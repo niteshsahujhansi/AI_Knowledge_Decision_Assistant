@@ -17,4 +17,9 @@ router = APIRouter(prefix="/api", tags=["ask"])
 
 @router.post("/ask")
 async def ask_assistant(payload: AskRequest, db: Session = Depends(get_db)) -> Dict[str, Any]:
-    return await process_visitor_question(db=db, token=payload.token, raw_question=payload.question)
+    return await process_visitor_question(
+        db=db,
+        token=payload.token,
+        raw_question=payload.question,
+        history=[turn.model_dump() for turn in payload.history],
+    )

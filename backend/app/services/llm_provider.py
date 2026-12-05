@@ -26,6 +26,14 @@ class DecisionTask:
 
 
 @dataclass
+class QueryPlan:
+    standalone_question: str
+    sub_queries: List[str]
+    merged_facts: Dict[str, Any]
+    is_follow_up: bool
+
+
+@dataclass
 class QuestionAnalysis:
     question_type: str
     intent_summary: str
@@ -223,7 +231,19 @@ def _extract_facts_locally(question: str) -> Dict[str, Any]:
             facts["academic_year"] = 4
 
     if any(k in q for k in ("sports scholarship", "athletic scholarship", "existing scholarship", "another scholarship")):
-        neg = any(p in q for p in ("no sports", "don't have", "do not have", "without any"))
+        neg = any(
+            p in q
+            for p in (
+                "no sports",
+                "don't have",
+                "do not have",
+                "didn't have",
+                "did not have",
+                "without any",
+                "without a sports",
+                "without sports",
+            )
+        )
         facts["existing_sports_scholarship"] = not neg
 
     days_match = re.search(r"(\d+)\s*(?:consecutive\s*)?(?:days?|business days?)", q)
@@ -260,9 +280,171 @@ def _extract_facts_locally(question: str) -> Dict[str, Any]:
     return facts
 
 
-def _local_decompose(question: str, chunks: List[RetrievedChunk]) -> QuestionAnalysis:
+CONTEXTUALIZE_SYSTEM_PROMPT = """You are a query contextualization and decomposition helper.
+Given recent conversation history and the latest visitor message:
+1. Determine if the latest message is a follow-up that depends on prior turns (pronouns like "it"/"that", or conditional changes like "what if my GPA was 3.5"). If it is a brand-new unrelated question, set is_follow_up=false and keep the question as-is.
+2. Rewrite follow-ups into a self-contained standalone_question preserving relevant constraints from prior turns (overriding any changed constraint).
+3. If standalone_question asks multiple distinct questions (e.g. two separate policies), split into 2-3 focused search sub_queries; otherwise return [standalone_question].
+Return STRICT JSON: {"is_follow_up": bool, "standalone_question": "...", "sub_queries": ["..."]}"""
+
+
+def _looks_like_follow_up(question: str) -> bool:
+    ql = question.lower().strip()
+    follow_phrases = (
+        "what if",
+        "and if",
+        "how about",
+        "what about",
+        "instead",
+        "suppose ",
+        "for it",
+        "for that",
+        "about it",
+        "about that",
+        "apply for it",
+        "apply for that",
+        "without it",
+        "if i didn't",
+        "if i did not",
+        "if i don't",
+        "if i do not",
+    )
+    if any(p in ql for p in follow_phrases):
+        return True
+    if re.search(r"\b(it|that|them|those)\b", ql) and len(tokenize(ql)) <= 8:
+        return True
+    if re.match(r"^(and|or|but|so)\b", ql):
+        return True
+    return False
+
+
+def _split_compound_question(standalone: str) -> List[str]:
+    text = standalone.strip()
+    # 1. Explicit multiple question marks
+    q_parts = [p.strip() + "?" for p in text.split("?") if len(tokenize(p)) >= 2]
+    if len(q_parts) >= 2:
+        return q_parts[:3]
+
+    # 2. Coordinated independent questions joined by " and " (avoid splitting condition lists after "if")
+    low = text.lower()
+    if " if " not in low and " compare " not in low and " difference between " not in low:
+        m = re.match(
+            r"^(.*?\b(?:what|when|where|who|how|are|is|can|do|does)\b.+?)\s+and\s+"
+            r"((?:what|when|where|who|how|are|is|can|do|does)\b.+)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            left = m.group(1).strip().rstrip("?") + "?"
+            right = m.group(2).strip().rstrip("?") + "?"
+            if len(tokenize(left)) >= 2 and len(tokenize(right)) >= 2:
+                return [left, right]
+
+    return [text]
+
+
+def _local_contextualize_and_split(question: str, history: List[Dict[str, str]]) -> QueryPlan:
+    current_facts = _extract_facts_locally(question)
+    user_turns = [h["content"].strip() for h in history if h.get("role") == "user" and h.get("content", "").strip()]
+
+    is_follow_up = bool(user_turns) and _looks_like_follow_up(question)
+    if not is_follow_up:
+        sub_queries = _split_compound_question(question)
+        return QueryPlan(
+            standalone_question=question,
+            sub_queries=sub_queries,
+            merged_facts=current_facts,
+            is_follow_up=False,
+        )
+
+    # Merge facts from recent user turns (oldest -> newest -> current turn overrides)
+    merged_facts: Dict[str, Any] = {}
+    for prev_q in user_turns[-3:]:
+        merged_facts.update(_extract_facts_locally(prev_q))
+    merged_facts.update(current_facts)
+
+    prev_question = user_turns[-1]
+    ql = question.lower().strip()
+    if "what if" in ql or "instead" in ql or "suppose" in ql or current_facts:
+        # Rebuild a clean standalone eligibility/policy query combining prior topic + updated facts
+        topic_prefix = re.split(r"\bif\b|\bgiven\b", prev_question, maxsplit=1, flags=re.IGNORECASE)[0].strip().rstrip("?.")
+        fact_phrases = []
+        if "academic_year" in merged_facts:
+            fact_phrases.append(f"a year {merged_facts['academic_year']} student")
+        if "gpa" in merged_facts:
+            fact_phrases.append(f"GPA {merged_facts['gpa']}")
+        if "existing_sports_scholarship" in merged_facts:
+            fact_phrases.append(
+                "already have a sports scholarship"
+                if merged_facts["existing_sports_scholarship"]
+                else "no sports scholarship"
+            )
+        if "tenure_months" in merged_facts:
+            fact_phrases.append(f"{merged_facts['tenure_months']} months tenure")
+        if "requested_days" in merged_facts:
+            fact_phrases.append(f"{merged_facts['requested_days']} consecutive days")
+        if "amount_usd" in merged_facts:
+            fact_phrases.append(f"${merged_facts['amount_usd']:.2f} expense")
+        if "has_receipt" in merged_facts:
+            fact_phrases.append("with a receipt" if merged_facts["has_receipt"] else "without a receipt")
+
+        if fact_phrases and topic_prefix:
+            standalone = f"{topic_prefix} if I have {', '.join(fact_phrases)}?"
+        else:
+            standalone = f"{prev_question.rstrip('?.')} — Follow-up: {question}"
+    else:
+        # Pronoun follow-up like "How do I apply for it?"
+        prev_keywords = " ".join(tokenize(prev_question)[:6])
+        standalone = re.sub(r"\b(it|that)\b", prev_keywords or "this policy", question, flags=re.IGNORECASE)
+
+    return QueryPlan(
+        standalone_question=standalone,
+        sub_queries=_split_compound_question(standalone),
+        merged_facts=merged_facts,
+        is_follow_up=True,
+    )
+
+
+async def contextualize_and_split_query(question: str, history: List[Dict[str, str]]) -> QueryPlan:
+    local_plan = _local_contextualize_and_split(question, history)
+    provider = settings.resolved_llm_provider()
+    if provider == "local_fallback" or (not history and len(local_plan.sub_queries) == 1):
+        return local_plan
+
+    hist_text = "\n".join(f"{t['role'].upper()}: {t['content'][:400]}" for t in history[-6:])
+    user_prompt = f"Conversation History:\n{hist_text or '(none)'}\n\nLatest Question:\n{question}"
+    try:
+        if provider == "openai":
+            data = await _call_openai_json(CONTEXTUALIZE_SYSTEM_PROMPT, user_prompt)
+        elif provider == "gemini":
+            data = await _call_gemini_json(CONTEXTUALIZE_SYSTEM_PROMPT, user_prompt)
+        elif provider == "openai_compatible":
+            data = await _call_compat_json(CONTEXTUALIZE_SYSTEM_PROMPT, user_prompt)
+        else:
+            return local_plan
+
+        is_fu = bool(data.get("is_follow_up", local_plan.is_follow_up))
+        standalone = str(data.get("standalone_question") or question).strip()
+        raw_subs = [str(s).strip() for s in (data.get("sub_queries") or []) if str(s).strip()]
+        sub_queries = raw_subs[:3] if raw_subs else [standalone]
+        merged_facts = dict(local_plan.merged_facts) if is_fu else _extract_facts_locally(standalone)
+        return QueryPlan(
+            standalone_question=standalone,
+            sub_queries=sub_queries,
+            merged_facts=merged_facts,
+            is_follow_up=is_fu,
+        )
+    except Exception:
+        return local_plan
+
+
+def _local_decompose(
+    question: str,
+    chunks: List[RetrievedChunk],
+    override_facts: Dict[str, Any] | None = None,
+) -> QuestionAnalysis:
     q_lower = question.lower().strip()
-    facts = _extract_facts_locally(question)
+    facts = dict(override_facts) if override_facts is not None else _extract_facts_locally(question)
 
     is_comparison = any(w in q_lower for w in ("compare", "difference between", "versus", " vs ", "compared to"))
     is_procedural = any(w in q_lower for w in ("how do i", "how can i", "how to ", "steps to", "process for", "apply for", "submit "))
@@ -459,10 +641,14 @@ def _local_decompose(question: str, chunks: List[RetrievedChunk]) -> QuestionAna
     )
 
 
-async def understand_and_decompose(question: str, chunks: List[RetrievedChunk]) -> QuestionAnalysis:
+async def understand_and_decompose(
+    question: str,
+    chunks: List[RetrievedChunk],
+    override_facts: Dict[str, Any] | None = None,
+) -> QuestionAnalysis:
     provider = settings.resolved_llm_provider()
     if provider == "local_fallback":
-        return _local_decompose(question, chunks)
+        return _local_decompose(question, chunks, override_facts=override_facts)
 
     context_preview = "\n\n".join(f"[{c.citation}] {c.content[:500]}" for c in chunks[:5])
     user_prompt = (
@@ -498,24 +684,32 @@ async def understand_and_decompose(question: str, chunks: List[RetrievedChunk]) 
                 )
             )
         if not tasks:
-            return _local_decompose(question, chunks)
+            return _local_decompose(question, chunks, override_facts=override_facts)
 
+        merged = dict(override_facts or {})
+        merged.update(dict(data.get("extracted_facts") or _extract_facts_locally(question)))
         return QuestionAnalysis(
             question_type=str(data.get("question_type", "direct_info")),
             intent_summary=str(data.get("intent_summary", question)),
-            extracted_facts=dict(data.get("extracted_facts") or _extract_facts_locally(question)),
+            extracted_facts=merged,
             requires_structured_decisions=bool(data.get("requires_structured_decisions", True)),
             decision_tasks=tasks,
             provider_used=provider,
         )
     except Exception:
-        fallback = _local_decompose(question, chunks)
+        fallback = _local_decompose(question, chunks, override_facts=override_facts)
         fallback.provider_used = f"{provider}->local_fallback"
         return fallback
 
 
-def _select_best_sentences(question: str, chunks: List[RetrievedChunk], max_sentences: int = 5) -> List[tuple[str, str]]:
-    q_tokens = set(tokenize(question))
+def _select_best_sentences(
+    question: str,
+    chunks: List[RetrievedChunk],
+    max_sentences: int = 5,
+    sub_queries: List[str] | None = None,
+) -> List[tuple[str, str]]:
+    queries = sub_queries if (sub_queries and len(sub_queries) > 1) else [question]
+    q_token_sets = [set(tokenize(q)) for q in queries]
     scored: List[tuple[float, str, str]] = []
     seen = set()
 
@@ -529,7 +723,7 @@ def _select_best_sentences(question: str, chunks: List[RetrievedChunk], max_sent
                 continue
             seen.add(key)
             s_tokens = set(tokenize(s))
-            overlap = len(q_tokens & s_tokens) / max(len(q_tokens), 1)
+            overlap = max(len(qt & s_tokens) / max(len(qt), 1) for qt in q_token_sets)
             score = 0.65 * overlap + 0.35 * chunk.combined_score
             scored.append((score, s, chunk.citation))
 
@@ -543,6 +737,7 @@ def _local_generate_answer(
     system1_results: List[Dict[str, Any]],
     combined_decision: Dict[str, Any],
     chunks: List[RetrievedChunk],
+    sub_queries: List[str] | None = None,
 ) -> str:
     if not combined_decision.get("grounded", False):
         return (
@@ -575,7 +770,12 @@ def _local_generate_answer(
             )
         lines.append("")
 
-    best_sents = _select_best_sentences(question, chunks, max_sentences=4)
+    best_sents = _select_best_sentences(
+        question,
+        chunks,
+        max_sentences=5 if (sub_queries and len(sub_queries) > 1) else 4,
+        sub_queries=sub_queries,
+    )
     if best_sents:
         header = "**Policy Details from Knowledge Base:**" if bool_decisions else "**Answer from Knowledge Base:**"
         lines.append(header)
@@ -591,6 +791,7 @@ async def generate_grounded_answer(
     system1_results: List[Dict[str, Any]],
     combined_decision: Dict[str, Any],
     chunks: List[RetrievedChunk],
+    sub_queries: List[str] | None = None,
 ) -> tuple[str, str]:
     if not combined_decision.get("grounded", False):
         return (
@@ -601,7 +802,12 @@ async def generate_grounded_answer(
 
     provider = settings.resolved_llm_provider()
     if provider == "local_fallback":
-        return _local_generate_answer(question, analysis, system1_results, combined_decision, chunks), "local_fallback"
+        return (
+            _local_generate_answer(
+                question, analysis, system1_results, combined_decision, chunks, sub_queries=sub_queries
+            ),
+            "local_fallback",
+        )
 
     excerpts = "\n\n".join(f"[{c.citation}]\n{c.content}" for c in chunks)
     user_prompt = (
@@ -623,6 +829,8 @@ async def generate_grounded_answer(
         pass
 
     return (
-        _local_generate_answer(question, analysis, system1_results, combined_decision, chunks),
+        _local_generate_answer(
+            question, analysis, system1_results, combined_decision, chunks, sub_queries=sub_queries
+        ),
         f"{provider}->local_fallback",
     )

@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
-import { apiFetch, AskResponse, CitationItem } from "@/lib/api";
+import { apiFetch, AskResponse, ChatTurn, CitationItem } from "@/lib/api";
 
 interface ChatMessage {
   id: string;
@@ -22,6 +22,7 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
   const [statusBad, setStatusBad] = useState(false);
   const [tokenError, setTokenError] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [welcomeMsg, setWelcomeMsg] = useState("");
   const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -48,6 +49,7 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
         setOrgName(`${meta.organization_name} Assistant`);
         setStatusLabel("Verified Tenant");
         setStatusBad(false);
+        setWelcomeMsg(meta.welcome_message);
         setMessages([
           {
             id: "welcome",
@@ -105,6 +107,11 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
     const trimmed = question.trim();
     if (!trimmed || sending || statusBad) return;
 
+    const historyPayload: ChatTurn[] = messages
+      .filter((m) => m.id !== "welcome" && !m.id.startsWith("t_") && !m.id.startsWith("e_"))
+      .slice(-8)
+      .map((m) => ({ role: m.role, content: m.text }));
+
     const userMsg: ChatMessage = { id: `u_${Date.now()}`, role: "user", text: trimmed };
     const thinkingId = `t_${Date.now()}`;
     setMessages((prev) => [
@@ -119,7 +126,7 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
       const res = await apiFetch<AskResponse>("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token, question: trimmed }),
+        body: JSON.stringify({ token, question: trimmed, history: historyPayload }),
       });
 
       setMessages((prev) =>
@@ -174,7 +181,21 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
             </div>
           </div>
         </div>
-        <span className={`badge ${statusBad ? "badge-danger" : "badge-success"}`}>{statusLabel}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+          <span className={`badge ${statusBad ? "badge-danger" : "badge-success"}`}>{statusLabel}</span>
+          {!statusBad && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setMessages(welcomeMsg ? [{ id: "welcome", role: "assistant", text: welcomeMsg }] : []);
+                inputRef.current?.focus();
+              }}
+            >
+              New Chat
+            </button>
+          )}
+        </div>
       </header>
 
       <main className="chat-messages" aria-live="polite" aria-label="Conversation transcript">

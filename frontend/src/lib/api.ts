@@ -71,6 +71,11 @@ export interface DecisionOutput {
   engine: string;
 }
 
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface AskResponse {
   organization_name: string;
   status: string;
@@ -79,6 +84,9 @@ export interface AskResponse {
   citations: CitationItem[];
   pipeline_trace: {
     organization: string;
+    is_follow_up?: boolean;
+    standalone_question?: string;
+    sub_queries?: string[];
     llm_understanding_provider: string;
     llm_answer_provider: string;
     system1_engine: string;

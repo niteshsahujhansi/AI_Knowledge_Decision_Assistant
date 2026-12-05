@@ -127,3 +127,86 @@ def test_full_sample_test_questions_suite(client):
             assert data["grounded"] is True, f"{item['id']} should be grounded"
             assert len(data["citations"]) >= 1
             assert len(data["pipeline_trace"]["parallel_decisions"]) >= 2
+
+
+def test_multi_turn_follow_up_and_no_unrelated_bleed(client):
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+
+    q1 = (
+        "Am I eligible for the merit scholarship if I am a 2nd-year student "
+        "with a 3.8 GPA and I already have a sports scholarship?"
+    )
+    r1 = client.post("/api/ask", json={"token": h_ast, "question": q1})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["pipeline_trace"]["combined_result"]["all_conditions_met"] is False
+
+    history = [
+        {"role": "user", "content": q1},
+        {"role": "assistant", "content": d1["answer"]},
+    ]
+
+    # Follow-up overrides only sports scholarship while inheriting GPA=3.8 & Year=2
+    r2 = client.post(
+        "/api/ask",
+        json={
+            "token": h_ast,
+            "question": "What if I did not have a sports scholarship?",
+            "history": history,
+        },
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["grounded"] is True
+    assert d2["pipeline_trace"]["is_follow_up"] is True
+    assert d2["pipeline_trace"]["extracted_facts"]["gpa"] == 3.8
+    assert d2["pipeline_trace"]["extracted_facts"]["academic_year"] == 2
+    assert d2["pipeline_trace"]["extracted_facts"]["existing_sports_scholarship"] is False
+    assert d2["pipeline_trace"]["combined_result"]["all_conditions_met"] is True
+
+    # Pronoun follow-up: "How do I apply for it?"
+    r3 = client.post(
+        "/api/ask",
+        json={
+            "token": h_ast,
+            "question": "How do I apply for it?",
+            "history": history,
+        },
+    )
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3["grounded"] is True
+    assert d3["pipeline_trace"]["is_follow_up"] is True
+    assert any(c["filename"] == "Scholarship_Rules.pdf" for c in d3["citations"])
+
+    # Unrelated out-of-scope question in the same chat must NOT bleed prior context
+    r4 = client.post(
+        "/api/ask",
+        json={
+            "token": h_ast,
+            "question": "What is the campus parking permit fee for electric motorcycles?",
+            "history": history,
+        },
+    )
+    assert r4.status_code == 200
+    d4 = r4.json()
+    assert d4["grounded"] is False
+    assert d4["pipeline_trace"]["is_follow_up"] is False
+
+
+def test_compound_multi_question_splitting(client):
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+
+    resp = client.post(
+        "/api/ask",
+        json={
+            "token": h_ast,
+            "question": "What are the residence hall quiet hours and are pets allowed?",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["grounded"] is True
+    assert len(data["pipeline_trace"]["sub_queries"]) == 2
+    pages = {c["page_number"] for c in data["citations"] if c["filename"] == "Campus_Housing_Policy.pdf"}
+    assert {1, 2}.issubset(pages)

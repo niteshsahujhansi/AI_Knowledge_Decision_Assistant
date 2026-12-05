@@ -12,7 +12,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.models import Assistant, Organization, UsageLog
-from app.services.llm_provider import generate_grounded_answer, understand_and_decompose
+from app.services.llm_provider import (
+    contextualize_and_split_query,
+    generate_grounded_answer,
+    understand_and_decompose,
+)
 from app.services.retrieval import RetrievedChunk, retrieve_org_chunks
 from app.services.system1_engine import evaluate_decisions_parallel
 
@@ -105,7 +109,7 @@ def _dedupe_citations(chunks: List[RetrievedChunk], max_refs: int = 4) -> List[D
     seen = set()
     citations: List[Dict[str, Any]] = []
     for c in chunks:
-        if c.combined_score < settings.grounding_min_relevance * 0.75 and citations:
+        if c.combined_score < settings.grounding_min_relevance * 0.5 and citations:
             continue
         key = (c.filename, c.page_number)
         if key in seen:
@@ -126,7 +130,46 @@ def _dedupe_citations(chunks: List[RetrievedChunk], max_refs: int = 4) -> List[D
     return citations
 
 
-async def process_visitor_question(db: Session, token: str, raw_question: str) -> Dict[str, Any]:
+async def _retrieve_merged_chunks(
+    db: Session,
+    org_id: int,
+    sub_queries: List[str],
+    top_k: int,
+) -> List[RetrievedChunk]:
+    """Retrieve chunks per sub-query and merge while preserving top hits for each sub-topic."""
+    if len(sub_queries) <= 1:
+        q = sub_queries[0] if sub_queries else ""
+        return await retrieve_org_chunks(db=db, org_id=org_id, query=q, top_k=top_k)
+
+    by_id: Dict[str, RetrievedChunk] = {}
+    guaranteed: List[RetrievedChunk] = []
+    per_sub_k = max(3, top_k // len(sub_queries) + 2)
+
+    for sq in sub_queries:
+        hits = await retrieve_org_chunks(db=db, org_id=org_id, query=sq, top_k=per_sub_k)
+        for rank, chunk in enumerate(hits):
+            prev = by_id.get(chunk.chunk_id)
+            if prev is None or chunk.combined_score > prev.combined_score:
+                by_id[chunk.chunk_id] = chunk
+            if rank < 2:
+                guaranteed.append(chunk)
+
+    merged: List[RetrievedChunk] = []
+    seen: set[str] = set()
+    for ch in guaranteed + sorted(by_id.values(), key=lambda c: c.combined_score, reverse=True):
+        best = by_id[ch.chunk_id]
+        if best.chunk_id not in seen:
+            seen.add(best.chunk_id)
+            merged.append(best)
+    return merged[: max(top_k, len(sub_queries) * 2)]
+
+
+async def process_visitor_question(
+    db: Session,
+    token: str,
+    raw_question: str,
+    history: List[Dict[str, str]] | None = None,
+) -> Dict[str, Any]:
     start = time.perf_counter()
 
     _, org = resolve_assistant_by_token(db, token)
@@ -146,8 +189,19 @@ async def process_visitor_question(db: Session, token: str, raw_question: str) -
         )
 
     try:
-        chunks = await retrieve_org_chunks(db=db, org_id=org_id, query=question, top_k=settings.top_k_chunks)
-        analysis = await understand_and_decompose(question, chunks)
+        query_plan = await contextualize_and_split_query(question, history or [])
+        effective_question = query_plan.standalone_question
+        chunks = await _retrieve_merged_chunks(
+            db=db,
+            org_id=org_id,
+            sub_queries=query_plan.sub_queries,
+            top_k=settings.top_k_chunks,
+        )
+        analysis = await understand_and_decompose(
+            effective_question,
+            chunks,
+            override_facts=query_plan.merged_facts if query_plan.is_follow_up else None,
+        )
         system1_results = await evaluate_decisions_parallel(
             tasks=analysis.decision_tasks,
             chunks=chunks,
@@ -159,20 +213,24 @@ async def process_visitor_question(db: Session, token: str, raw_question: str) -
             question_type=analysis.question_type,
         )
         answer_text, answer_provider = await generate_grounded_answer(
-            question=question,
+            question=effective_question,
             analysis=analysis,
             system1_results=system1_results,
             combined_decision=combined_decision,
             chunks=chunks,
+            sub_queries=query_plan.sub_queries,
         )
 
         grounded = bool(combined_decision["grounded"])
-        citations = _dedupe_citations(chunks) if grounded else []
+        citations = _dedupe_citations(chunks, max_refs=max(4, len(query_plan.sub_queries) * 2)) if grounded else []
         status_label = "answered" if grounded else "unable_to_answer"
         latency_ms = int((time.perf_counter() - start) * 1000)
 
         pipeline_trace = {
             "organization": org_name,
+            "is_follow_up": query_plan.is_follow_up,
+            "standalone_question": effective_question,
+            "sub_queries": query_plan.sub_queries,
             "llm_understanding_provider": analysis.provider_used,
             "llm_answer_provider": answer_provider,
             "system1_engine": system1_results[0]["engine"] if system1_results else "none",
