@@ -1,0 +1,132 @@
+{
+  "description": "Mandatory test suite covering 2 organizations, 15 questions across all required categories.",
+  "organizations": [
+    {
+      "key": "horizon",
+      "name": "Horizon University Financial Aid",
+      "email": "admin@horizon.edu",
+      "documents": [
+        "Scholarship_Rules.pdf",
+        "Campus_Housing_Policy.pdf",
+        "Academic_Appeals_Guide.pdf"
+      ]
+    },
+    {
+      "key": "novacloud",
+      "name": "NovaCloud Systems HR",
+      "email": "hr@novacloud.io",
+      "documents": [
+        "Employee_Leave_Policy.pdf",
+        "Expense_Reimbursement_Rules.pdf",
+        "Remote_Work_Guidelines.pdf"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "id": "Q1",
+      "org": "horizon",
+      "type": "direct_info",
+      "question": "What are the quiet hours in Horizon University residence halls?",
+      "expected": "Sun-Thu 10:00 PM - 7:00 AM, Fri-Sat 12:00 AM - 8:00 AM (Campus_Housing_Policy.pdf - Page 1)"
+    },
+    {
+      "id": "Q2",
+      "org": "horizon",
+      "type": "comparison",
+      "question": "Compare the Unlimited Dining Plan and the Flex 14 Plan.",
+      "expected": "Unlimited ($2,850, unlimited swipes, $200 Dining Dollars, 8 guest passes) vs Flex 14 ($2,350, 14/wk, $350 Dining Dollars, 4 guest passes)."
+    },
+    {
+      "id": "Q3",
+      "org": "horizon",
+      "type": "procedural",
+      "question": "How do I submit an academic appeal if my GPA drops below the scholarship requirement?",
+      "expected": "SAP Appeal within 14 days: Form FA-204, 1-page personal statement, Academic Advisor sign-off."
+    },
+    {
+      "id": "Q4",
+      "org": "horizon",
+      "type": "multi_condition_decision",
+      "question": "Am I eligible for the merit scholarship if I am a 2nd-year student with a 3.8 GPA and I already have a sports scholarship?",
+      "expected": "GPA 3.8 >= 3.75 (Met), Year 2 >= 2 (Met), Existing sports scholarship (Disqualified - not stackable) -> Ineligible."
+    },
+    {
+      "id": "Q5",
+      "org": "horizon",
+      "type": "multi_condition_decision",
+      "question": "Am I eligible for the merit scholarship if I am a 3rd-year student with a 3.85 GPA and no sports scholarship?",
+      "expected": "All conditions met -> Eligible for Merit Scholarship."
+    },
+    {
+      "id": "Q6",
+      "org": "horizon",
+      "type": "policy",
+      "question": "Are pets allowed in residence halls?",
+      "expected": "Prohibited except fish in <=10 gal tanks; Service/ESA require Accessibility registration 30 days prior."
+    },
+    {
+      "id": "Q7",
+      "org": "horizon",
+      "type": "out_of_scope",
+      "question": "What is the campus parking permit fee for electric motorcycles?",
+      "expected": "Unable to answer / not found in Horizon University's uploaded knowledge base."
+    },
+    {
+      "id": "Q8",
+      "org": "novacloud",
+      "type": "direct_info",
+      "question": "How many days of annual PTO do full-time NovaCloud employees accrue?",
+      "expected": "20 days per calendar year (1.67 days/month)."
+    },
+    {
+      "id": "Q9",
+      "org": "novacloud",
+      "type": "multi_condition_decision",
+      "question": "Can I take 8 consecutive days of paid vacation if I have 6 months of tenure as a full-time employee?",
+      "expected": "Tenure 6 >= 3 months (Met), 8 <= 10 consecutive days (Met), full-time eligible (Met) -> Eligible."
+    },
+    {
+      "id": "Q10",
+      "org": "novacloud",
+      "type": "multi_condition_decision",
+      "question": "Will my $60 domestic business meal expense be reimbursed if I lost my receipt?",
+      "expected": "$60 <= $75 cap (Met), but > $25 requires itemized receipt -> Not reimbursable without receipt."
+    },
+    {
+      "id": "Q11",
+      "org": "novacloud",
+      "type": "policy",
+      "question": "Are contractors eligible for the $600 home office equipment stipend?",
+      "expected": "No, contractors are not eligible."
+    },
+    {
+      "id": "Q12",
+      "org": "novacloud",
+      "type": "comparison",
+      "question": "What is the difference between hybrid and fully remote work guidelines at NovaCloud?",
+      "expected": "Hybrid: 3 days in hub (Tue-Thu), 2 remote. Fully remote: within +/-3 hrs of 10am-3pm PT core window."
+    },
+    {
+      "id": "Q13",
+      "org": "novacloud",
+      "type": "procedural",
+      "question": "How do I request temporary international remote work?",
+      "expected": "Full-time, 6+ months tenure, up to 20 business days/year, submit Security & HR pre-clearance 15 business days prior."
+    },
+    {
+      "id": "Q14",
+      "org": "novacloud",
+      "type": "out_of_scope",
+      "question": "What is NovaCloud's 401k employer matching percentage and dental insurance copay?",
+      "expected": "Unable to answer / not present in NovaCloud's uploaded knowledge base."
+    },
+    {
+      "id": "Q15_ISOLATION",
+      "org": "horizon",
+      "type": "isolation_check",
+      "question": "What is the daily domestic meal reimbursement cap and PTO allowance?",
+      "expected": "Must NOT retrieve NovaCloud HR documents; must report not found in Horizon University KB."
+    }
+  ]
+}
