@@ -1,4 +1,8 @@
-"""SQLAlchemy 2.0 ORM models for multi-tenant organizations, assistants, documents, chunks, and usage."""
+"""SQLAlchemy 2.0 ORM models for relational tenant, auth, document metadata, and usage logs.
+
+Chunk text and embeddings live exclusively in Qdrant (dense + sparse hybrid index) to avoid
+duplicate storage and eliminate relational full-table scans on retrieval.
+"""
 
 from __future__ import annotations
 
@@ -30,9 +34,6 @@ class Organization(Base):
         back_populates="organization", cascade="all, delete-orphan", uselist=False
     )
     documents: Mapped[List["Document"]] = relationship(
-        back_populates="organization", cascade="all, delete-orphan"
-    )
-    chunks: Mapped[List["DocumentChunk"]] = relationship(
         back_populates="organization", cascade="all, delete-orphan"
     )
     usage_logs: Mapped[List["UsageLog"]] = relationship(
@@ -75,33 +76,6 @@ class Document(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     organization: Mapped["Organization"] = relationship(back_populates="documents")
-    chunks: Mapped[List["DocumentChunk"]] = relationship(
-        back_populates="document", cascade="all, delete-orphan"
-    )
-
-
-class DocumentChunk(Base):
-    __tablename__ = "document_chunks"
-    __table_args__ = (
-        Index("ix_chunks_org_id", "org_id"),
-        Index("ix_chunks_doc_id", "doc_id"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    org_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
-    )
-    doc_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
-    )
-    filename: Mapped[str] = mapped_column(String(255), nullable=False)
-    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
-    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
-
-    organization: Mapped["Organization"] = relationship(back_populates="chunks")
-    document: Mapped["Document"] = relationship(back_populates="chunks")
 
 
 class UsageLog(Base):

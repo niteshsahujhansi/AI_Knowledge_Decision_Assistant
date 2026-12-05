@@ -1,7 +1,8 @@
-"""Qdrant Vector Database store with strict per-organization payload filtering."""
+"""Qdrant Hybrid Vector Database store (Dense + Sparse IDF + RRF) with strict org_id isolation."""
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -14,8 +15,18 @@ from app.core.config import settings
 _qdrant_client: QdrantClient | None = None
 
 
+def close_qdrant() -> None:
+    global _qdrant_client
+    if _qdrant_client is not None:
+        try:
+            _qdrant_client.close()
+        except Exception:
+            pass
+        _qdrant_client = None
+
+
 def configure_qdrant(client: QdrantClient | None = None) -> QdrantClient:
-    """Configure or reset the singleton QdrantClient (supports server URL, local path, or :memory:)."""
+    """Configure or reset the singleton QdrantClient (server URL, local path, or :memory:)."""
     global _qdrant_client
     close_qdrant()
     if client is not None:
@@ -35,16 +46,6 @@ def configure_qdrant(client: QdrantClient | None = None) -> QdrantClient:
     return _qdrant_client
 
 
-def close_qdrant() -> None:
-    global _qdrant_client
-    if _qdrant_client is not None:
-        try:
-            _qdrant_client.close()
-        except Exception:
-            pass
-        _qdrant_client = None
-
-
 def get_qdrant_client() -> QdrantClient:
     global _qdrant_client
     if _qdrant_client is None:
@@ -53,7 +54,11 @@ def get_qdrant_client() -> QdrantClient:
 
 
 def collection_name_for_dim(vector_dim: int) -> str:
-    return f"{settings.qdrant_collection}_{vector_dim}"
+    return f"{settings.qdrant_collection}_hybrid_{vector_dim}"
+
+
+def make_chunk_point_id(org_id: int, doc_id: int, chunk_index: int) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"akda:org:{org_id}:doc:{doc_id}:chunk:{chunk_index}"))
 
 
 def ensure_collection(vector_dim: int) -> str:
@@ -63,7 +68,12 @@ def ensure_collection(vector_dim: int) -> str:
     if cname not in existing:
         client.create_collection(
             collection_name=cname,
-            vectors_config=qm.VectorParams(size=vector_dim, distance=qm.Distance.COSINE),
+            vectors_config={
+                "dense": qm.VectorParams(size=vector_dim, distance=qm.Distance.COSINE),
+            },
+            sparse_vectors_config={
+                "sparse": qm.SparseVectorParams(modifier=qm.Modifier.IDF),
+            },
         )
         if settings.qdrant_url.strip():
             for field_name in ("org_id", "doc_id"):
@@ -85,23 +95,28 @@ def upsert_chunk_vectors(
     records: List[Dict[str, Any]],
 ) -> None:
     """
-    Upsert chunk vectors into Qdrant with mandatory org_id & doc_id payload metadata.
-    Each record: {chunk_id, page_number, chunk_index, content, vector}
+    Upsert chunk dense + sparse vectors and payload into Qdrant.
+    Each record: {page_number, chunk_index, content, dense_vector, sparse_indices, sparse_values}
     """
     if not records:
         return
-    vector_dim = len(records[0]["vector"])
+    vector_dim = len(records[0]["dense_vector"])
     cname = ensure_collection(vector_dim)
     client = get_qdrant_client()
 
     points = [
         qm.PointStruct(
-            id=int(rec["chunk_id"]),
-            vector=[float(x) for x in rec["vector"]],
+            id=make_chunk_point_id(org_id, doc_id, int(rec["chunk_index"])),
+            vector={
+                "dense": [float(x) for x in rec["dense_vector"]],
+                "sparse": qm.SparseVector(
+                    indices=[int(i) for i in rec["sparse_indices"]],
+                    values=[float(v) for v in rec["sparse_values"]],
+                ),
+            },
             payload={
                 "org_id": int(org_id),
                 "doc_id": int(doc_id),
-                "chunk_id": int(rec["chunk_id"]),
                 "filename": filename,
                 "page_number": int(rec["page_number"]),
                 "chunk_index": int(rec["chunk_index"]),
@@ -113,44 +128,80 @@ def upsert_chunk_vectors(
     client.upsert(collection_name=cname, points=points, wait=True)
 
 
-def search_org_vectors(
+def hybrid_search_org(
     org_id: int,
-    query_vector: List[float],
-    top_k: int = 12,
-) -> Dict[int, float]:
+    dense_vector: List[float],
+    sparse_indices: List[int],
+    sparse_values: List[float],
+    top_k: int = 8,
+) -> List[Dict[str, Any]]:
     """
-    Query Qdrant STRICTLY filtered by `org_id`.
-    Returns mapping of chunk_id -> cosine similarity score [0..1].
+    Execute native Qdrant Hybrid Search (Dense + Sparse IDF Prefetch fused via RRF),
+    strictly filtered by `org_id`.
     """
-    if not query_vector:
-        return {}
-    vector_dim = len(query_vector)
+    if not dense_vector:
+        return []
+    vector_dim = len(dense_vector)
     cname = collection_name_for_dim(vector_dim)
     client = get_qdrant_client()
     existing = {c.name for c in client.get_collections().collections}
     if cname not in existing:
-        return {}
+        return []
 
     tenant_filter = qm.Filter(
         must=[qm.FieldCondition(key="org_id", match=qm.MatchValue(value=int(org_id)))]
     )
+    prefetch_limit = max(top_k * 3, 18)
+    prefetches = [
+        qm.Prefetch(
+            query=[float(x) for x in dense_vector],
+            using="dense",
+            filter=tenant_filter,
+            limit=prefetch_limit,
+        )
+    ]
+    if sparse_indices:
+        prefetches.append(
+            qm.Prefetch(
+                query=qm.SparseVector(
+                    indices=[int(i) for i in sparse_indices],
+                    values=[float(v) for v in sparse_values],
+                ),
+                using="sparse",
+                filter=tenant_filter,
+                limit=prefetch_limit,
+            )
+        )
 
     response = client.query_points(
         collection_name=cname,
-        query=[float(x) for x in query_vector],
-        query_filter=tenant_filter,
+        prefetch=prefetches,
+        query=qm.FusionQuery(fusion=qm.Fusion.RRF),
         limit=top_k,
         with_payload=True,
+        with_vectors=["dense"],
     )
-    scores: Dict[int, float] = {}
+
+    candidates: List[Dict[str, Any]] = []
     for pt in response.points:
         payload = pt.payload or {}
-        # Double-check tenant isolation at application boundary too
         if int(payload.get("org_id", -1)) != int(org_id):
             continue
-        cid = int(payload.get("chunk_id", pt.id))
-        scores[cid] = max(0.0, float(pt.score))
-    return scores
+        vec_map = pt.vector if isinstance(pt.vector, dict) else {}
+        candidates.append(
+            {
+                "point_id": str(pt.id),
+                "org_id": int(payload["org_id"]),
+                "doc_id": int(payload["doc_id"]),
+                "filename": str(payload["filename"]),
+                "page_number": int(payload["page_number"]),
+                "chunk_index": int(payload["chunk_index"]),
+                "content": str(payload["content"]),
+                "rrf_score": float(pt.score),
+                "dense_vector": vec_map.get("dense", []),
+            }
+        )
+    return candidates
 
 
 def delete_document_vectors(org_id: int, doc_id: int, vector_dim: int = 384) -> None:

@@ -1,4 +1,4 @@
-"""Tenant-isolated hybrid retrieval combining Qdrant vector search + BM25/TF-IDF via SQLAlchemy."""
+"""Scalable tenant-isolated hybrid retrieval via Qdrant (Dense + Sparse RRF) and top-k reranking."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Sequence
+from typing import Any, Dict, List, Sequence, Tuple
 
 import httpx
 import numpy as np
@@ -14,8 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import Document, DocumentChunk
-from app.db.qdrant_store import search_org_vectors
+from app.db.models import Document
+from app.db.qdrant_store import hybrid_search_org
 
 
 LOCAL_EMBED_DIM = 384
@@ -31,7 +31,7 @@ STOPWORDS = {
 
 @dataclass
 class RetrievedChunk:
-    chunk_id: int
+    chunk_id: str
     doc_id: int
     org_id: int
     filename: str
@@ -50,6 +50,28 @@ class RetrievedChunk:
 def tokenize(text: str) -> List[str]:
     tokens = re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
     return [t for t in tokens if t not in STOPWORDS and len(t) > 1]
+
+
+def _ngram_tokens(text: str) -> List[str]:
+    unigrams = tokenize(text)
+    bigrams = [f"{unigrams[i]}_{unigrams[i+1]}" for i in range(len(unigrams) - 1)]
+    return unigrams + bigrams
+
+
+def build_sparse_vector(text: str) -> Tuple[List[int], List[float]]:
+    """Build deterministic hashed sparse vector (sublinear TF) for Qdrant SparseVectorParams(IDF)."""
+    terms = _ngram_tokens(text)
+    if not terms:
+        return [], []
+    tf: Dict[int, int] = {}
+    for term in terms:
+        digest = hashlib.blake2b(term.encode("utf-8"), digest_size=4).digest()
+        idx = int.from_bytes(digest, "little") & 0x7FFFFFFF
+        tf[idx] = tf.get(idx, 0) + 1
+
+    indices = sorted(tf.keys())
+    values = [round(1.0 + math.log(tf[i]), 4) for i in indices]
+    return indices, values
 
 
 def _local_dense_embedding(text: str, dim: int = LOCAL_EMBED_DIM) -> List[float]:
@@ -114,52 +136,18 @@ def compute_embeddings_sync(texts: Sequence[str]) -> List[List[float]]:
     return [_local_dense_embedding(t) for t in texts]
 
 
-def _bm25_scores(query: str, docs: List[str]) -> List[float]:
-    q_tokens = tokenize(query)
-    if not q_tokens or not docs:
-        return [0.0] * len(docs)
-
-    doc_tokens_list = [tokenize(d) for d in docs]
-    N = len(docs)
-    avg_dl = sum(len(dt) for dt in doc_tokens_list) / max(N, 1)
-    k1 = 1.5
-    b = 0.75
-
-    df: Dict[str, int] = {}
-    for dt in doc_tokens_list:
-        for t in set(dt):
-            df[t] = df.get(t, 0) + 1
-
-    raw_scores: List[float] = []
-    for dt in doc_tokens_list:
-        dl = len(dt)
-        tf_map: Dict[str, int] = {}
-        for t in dt:
-            tf_map[t] = tf_map.get(t, 0) + 1
-        score = 0.0
-        for qt in q_tokens:
-            if qt not in tf_map:
-                continue
-            n_q = df.get(qt, 0)
-            idf = math.log((N - n_q + 0.5) / (n_q + 0.5) + 1.0)
-            tf = tf_map[qt]
-            denom = tf + k1 * (1.0 - b + b * (dl / max(avg_dl, 1.0)))
-            score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-9))
-        raw_scores.append(score)
-
-    max_s = max(raw_scores) if raw_scores else 0.0
-    if max_s <= 1e-9:
-        return [0.0] * len(docs)
-    return [min(1.0, s / max(max_s, 3.0)) for s in raw_scores]
+def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    a = np.asarray(vec_a, dtype=np.float32)
+    b = np.asarray(vec_b, dtype=np.float32)
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom <= 1e-9:
+        return 0.0
+    return max(0.0, float(np.dot(a, b) / denom))
 
 
-def _ngram_tokens(text: str) -> List[str]:
-    unigrams = tokenize(text)
-    bigrams = [f"{unigrams[i]}_{unigrams[i+1]}" for i in range(len(unigrams) - 1)]
-    return unigrams + bigrams
-
-
-def _tfidf_cosine_scores(query: str, docs: List[str]) -> List[float]:
+def _tfidf_cosine_top_k(query: str, docs: List[str]) -> List[float]:
     if not docs:
         return []
     q_terms = _ngram_tokens(query)
@@ -207,57 +195,68 @@ async def retrieve_org_chunks(
     top_k: int | None = None,
 ) -> List[RetrievedChunk]:
     """
-    Retrieve top-k chunks STRICTLY scoped to `org_id`.
-    Combines Qdrant dense vector search (filtered by org_id) with BM25/TF-IDF lexical scoring.
+    O(log N) scalable hybrid retrieval inside Qdrant:
+    1. Read ONLY distinct vector_dim(s) for `org_id` from SQL (no chunk rows loaded).
+    2. Run Qdrant Hybrid Search (dense + sparse IDF prefetch fused via RRF) filtered by `org_id`.
+    3. Compute calibrated dense + lexical grounding scores ONLY over the top-k returned candidates.
     """
     limit = top_k or settings.top_k_chunks
-    rows = db.execute(
-        select(DocumentChunk)
-        .where(DocumentChunk.org_id == org_id)
-        .order_by(DocumentChunk.doc_id.asc(), DocumentChunk.page_number.asc(), DocumentChunk.chunk_index.asc())
-    ).scalars().all()
-
-    if not rows:
-        return []
-
-    # Determine vector dimensionality stored for this org's documents
     doc_dims = db.execute(
         select(Document.vector_dim).where(Document.org_id == org_id).distinct()
     ).scalars().all()
-    target_dims = set(doc_dims) or {LOCAL_EMBED_DIM}
+    if not doc_dims:
+        return []
 
-    qdrant_scores: Dict[int, float] = {}
-    for dim in target_dims:
+    sparse_idx, sparse_val = build_sparse_vector(query)
+    seen_ids: set[str] = set()
+    candidates: List[Dict[str, Any]] = []
+    query_vecs_by_dim: Dict[int, List[float]] = {}
+
+    for dim in set(doc_dims):
         if dim == LOCAL_EMBED_DIM:
             q_vec = _local_dense_embedding(query, dim=LOCAL_EMBED_DIM)
         else:
             q_vecs = await compute_embeddings([query])
             q_vec = q_vecs[0] if len(q_vecs[0]) == dim else _local_dense_embedding(query, dim=dim)
-        hits = search_org_vectors(org_id=org_id, query_vector=q_vec, top_k=max(limit * 3, 20))
-        for cid, sc in hits.items():
-            qdrant_scores[cid] = max(qdrant_scores.get(cid, 0.0), sc)
+        query_vecs_by_dim[dim] = q_vec
 
-    contents = [r.content for r in rows]
-    tfidf_scores = _tfidf_cosine_scores(query, contents)
-    bm25 = _bm25_scores(query, contents)
+        hits = hybrid_search_org(
+            org_id=org_id,
+            dense_vector=q_vec,
+            sparse_indices=sparse_idx,
+            sparse_values=sparse_val,
+            top_k=max(limit * 2, 10),
+        )
+        for h in hits:
+            if h["point_id"] not in seen_ids:
+                seen_ids.add(h["point_id"])
+                h["_dim"] = dim
+                candidates.append(h)
+
+    if not candidates:
+        return []
+
+    contents = [c["content"] for c in candidates]
+    tfidf_scores = _tfidf_cosine_top_k(query, contents)
     q_tokens = set(tokenize(query))
 
     results: List[RetrievedChunk] = []
-    for i, row in enumerate(rows):
-        c_tokens = set(tokenize(row.content))
+    for i, cand in enumerate(candidates):
+        c_tokens = set(tokenize(cand["content"]))
         overlap = (len(q_tokens & c_tokens) / len(q_tokens)) if q_tokens else 0.0
-        kw_score = 0.50 * tfidf_scores[i] + 0.30 * bm25[i] + 0.20 * overlap
-        v_score = qdrant_scores.get(row.id, 0.0)
-        combined = 0.62 * kw_score + 0.38 * v_score
+        q_vec = query_vecs_by_dim[cand["_dim"]]
+        v_score = _cosine_similarity(q_vec, cand.get("dense_vector", []))
+        kw_score = 0.55 * tfidf_scores[i] + 0.45 * overlap
+        combined = 0.58 * kw_score + 0.42 * v_score
         results.append(
             RetrievedChunk(
-                chunk_id=row.id,
-                doc_id=row.doc_id,
-                org_id=row.org_id,
-                filename=row.filename,
-                page_number=row.page_number,
-                chunk_index=row.chunk_index,
-                content=row.content,
+                chunk_id=cand["point_id"],
+                doc_id=cand["doc_id"],
+                org_id=cand["org_id"],
+                filename=cand["filename"],
+                page_number=cand["page_number"],
+                chunk_index=cand["chunk_index"],
+                content=cand["content"],
                 keyword_score=round(kw_score, 4),
                 vector_score=round(v_score, 4),
                 combined_score=round(combined, 4),

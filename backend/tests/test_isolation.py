@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from app.db.qdrant_store import search_org_vectors
-from app.services.retrieval import compute_embeddings_sync
+from app.db.qdrant_store import hybrid_search_org
+from app.services.retrieval import build_sparse_vector, compute_embeddings_sync
 from tests.conftest import make_pdf_bytes, register_and_auth
 
 
@@ -60,11 +60,23 @@ def test_cross_tenant_knowledge_isolation_and_qdrant_filter(client):
     )
     assert up_b.status_code == 201
 
-    # Verify Qdrant payload filter isolation directly at the vector store layer
+    # Verify Qdrant payload filter isolation directly at the hybrid vector store layer
     q_vec = compute_embeddings_sync(["Project Aurora-99 NovaCloud PTO"])[0]
-    hits_for_a = search_org_vectors(org_id=org_a["org_id"], query_vector=q_vec, top_k=10)
-    hits_for_b = search_org_vectors(org_id=org_b["org_id"], query_vector=q_vec, top_k=10)
-    assert set(hits_for_a.keys()).isdisjoint(set(hits_for_b.keys()))
+    s_idx, s_val = build_sparse_vector("Project Aurora-99 NovaCloud PTO")
+    hits_for_a = {
+        h["point_id"]
+        for h in hybrid_search_org(
+            org_id=org_a["org_id"], dense_vector=q_vec, sparse_indices=s_idx, sparse_values=s_val, top_k=10
+        )
+    }
+    hits_for_b = {
+        h["point_id"]
+        for h in hybrid_search_org(
+            org_id=org_b["org_id"], dense_vector=q_vec, sparse_indices=s_idx, sparse_values=s_val, top_k=10
+        )
+    }
+    assert hits_for_a.isdisjoint(hits_for_b)
+    assert len(hits_for_b) >= 1
 
     # Org B cannot list or delete Org A's document
     list_b = client.get("/api/documents", headers=org_b["headers"]).json()["documents"]

@@ -10,11 +10,11 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_org
 from app.core.config import settings
-from app.db.models import Document, DocumentChunk, Organization
+from app.db.models import Document, Organization
 from app.db.qdrant_store import delete_document_vectors, upsert_chunk_vectors
 from app.db.session import get_db
 from app.services.pdf_processor import remove_stored_file, validate_and_process_pdf
-from app.services.retrieval import compute_embeddings
+from app.services.retrieval import build_sparse_vector, compute_embeddings
 
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -121,23 +121,15 @@ async def upload_document(
 
     qdrant_records = []
     for chunk, emb in zip(processed.chunks, embeddings):
-        chunk_row = DocumentChunk(
-            org_id=org_id,
-            doc_id=doc.id,
-            filename=processed.filename,
-            page_number=chunk.page_number,
-            chunk_index=chunk.chunk_index,
-            content=chunk.content,
-        )
-        db.add(chunk_row)
-        db.flush()
+        s_idx, s_val = build_sparse_vector(chunk.content)
         qdrant_records.append(
             {
-                "chunk_id": chunk_row.id,
                 "page_number": chunk.page_number,
                 "chunk_index": chunk.chunk_index,
                 "content": chunk.content,
-                "vector": emb,
+                "dense_vector": emb,
+                "sparse_indices": s_idx,
+                "sparse_values": s_val,
             }
         )
 
@@ -155,7 +147,7 @@ async def upload_document(
         remove_stored_file(processed.storage_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to store vectors in Qdrant: {exc}",
+            detail=f"Failed to store hybrid vectors in Qdrant: {exc}",
         )
 
     if old_doc is not None:
@@ -163,7 +155,7 @@ async def upload_document(
         if old_storage_path:
             remove_stored_file(old_storage_path)
 
-    return {"message": "PDF uploaded and indexed in Qdrant successfully.", "document": _doc_to_dict(doc)}
+    return {"message": "PDF uploaded and indexed in Qdrant hybrid store.", "document": _doc_to_dict(doc)}
 
 
 @router.delete("/{doc_id}")

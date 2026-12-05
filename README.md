@@ -21,13 +21,13 @@ AI_Knowledge_Decision_Assistant/
 │   │   │   ├── config.py            # Pydantic Settings (SQLAlchemy, Qdrant, LLM, System 1, limits)
 │   │   │   └── security.py          # PBKDF2-HMAC-SHA256, HMAC adm_ sessions, opaque ast_ tokens
 │   │   ├── db/
-│   │   │   ├── models.py            # SQLAlchemy 2.0 ORM (Organization, Assistant, Document, DocumentChunk, UsageLog)
+│   │   │   ├── models.py            # SQLAlchemy 2.0 ORM (Organization, Assistant, Document, UsageLog)
 │   │   │   ├── session.py           # SQLAlchemy Engine, SessionLocal, get_db
-│   │   │   └── qdrant_store.py      # Qdrant client (server URL or local path) + strict org_id payload Filter
+│   │   │   └── qdrant_store.py      # Qdrant Hybrid Store (Dense + Sparse IDF + RRF) filtered by org_id
 │   │   ├── schemas/                 # Pydantic request/response contracts
 │   │   ├── services/
 │   │   │   ├── pdf_processor.py     # PDF validation (%PDF-, 10MB, 20 pages, 10 docs) & page chunking
-│   │   │   ├── retrieval.py         # Hybrid Qdrant dense vector + BM25/TF-IDF retrieval
+│   │   │   ├── retrieval.py         # Scalable Qdrant Hybrid Search (Prefetch Dense + Sparse -> RRF) + top-k rerank
 │   │   │   ├── llm_provider.py      # System 2 NLU (decompose) & NLG (grounded synthesis)
 │   │   │   ├── system1_engine.py    # Parallel System 1 decisions (Classification, Boolean, Choice, Score)
 │   │   │   ├── pipeline.py          # End-to-end orchestrator + Application Logic Combiner
@@ -102,11 +102,8 @@ pytest -v
 ```mermaid
 flowchart LR
     Visitor["Visitor / Next.js Chat / Embedded Widget"] -->|"POST /api/ask (token, question)"| TokenAuth["Server-Side Token Validation (SQLAlchemy)"]
-    TokenAuth -->|"Resolves isolated org_id"| Qdrant["Qdrant Vector Search (Filter: org_id == X)"]
-    TokenAuth -->|"Loads tenant chunks"| Lexical["SQLAlchemy + BM25/TF-IDF"]
-    Qdrant --> Hybrid["Hybrid Fusion + Page Citations"]
-    Lexical --> Hybrid
-    Hybrid -->|"Top-k chunks"| LLM1["LLM Stage 1: Question Understanding & Decomposition"]
+    TokenAuth -->|"Resolves isolated org_id"| Qdrant["Qdrant Hybrid Search (Dense + Sparse IDF Prefetch -> RRF, org_id == X)"]
+    Qdrant -->|"Top-k chunks + calibrated grounding"| LLM1["LLM Stage 1: Question Understanding & Decomposition"]
     LLM1 -->|"Extracted facts + typed tasks"| S1Group
 
     subgraph S1Group["Parallel System 1 Decisions (asyncio.gather)"]
@@ -125,8 +122,9 @@ flowchart LR
 
 ## 4. Knowledge Base, Qdrant & SQLAlchemy Design
 
-- **Relational Metadata (`SQLAlchemy 2.0 ORM`)**: `Organization`, `Assistant`, `Document`, `DocumentChunk`, and `UsageLog` models with foreign-key cascading deletes and `org_id` indexes.
-- **Vector Index (`Qdrant`)**: Chunk embeddings are stored in Qdrant with integer payload fields `org_id`, `doc_id`, `chunk_id`, `filename`, `page_number`, and `content`. Every vector query enforces `Filter(must=[FieldCondition(key="org_id", match=MatchValue(value=org_id))])`.
+- **Clean Separation of Storage Responsibilities**:
+  - **Relational System of Record (`SQLAlchemy 2.0 ORM`)**: Stores `Organization`, `Assistant`, `Document` metadata, and `UsageLog` with foreign-key cascading deletes and `org_id` indexes. No chunk text is duplicated in SQL and no SQL chunk scans happen during queries.
+  - **Dedicated Hybrid Search Engine (`Qdrant`)**: Stores chunks once with named **`dense`** vectors (cosine similarity) and **`sparse`** vectors (`Modifier.IDF` sublinear TF unigrams/bigrams) plus payload metadata (`org_id`, `doc_id`, `filename`, `page_number`, `chunk_index`, `content`). Every search uses Qdrant `Prefetch` + `FusionQuery(fusion=Fusion.RRF)` strictly filtered by `org_id`, scaling in $O(\log N)$ without loading full tenant corpora into Python memory.
 - **Mandatory Limits Enforced Server-Side**:
   - Max **10 PDF documents** per organization (`400 Bad Request` on 11th; supports atomic replace or delete + re-upload).
   - Max **20 pages** per PDF.

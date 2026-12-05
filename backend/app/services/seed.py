@@ -13,11 +13,11 @@ from sqlalchemy import func, select
 
 from app.core.config import REPO_ROOT
 from app.core.security import generate_assistant_token, hash_password
-from app.db.models import Assistant, Document, DocumentChunk, Organization
+from app.db.models import Assistant, Document, Organization
 from app.db.qdrant_store import upsert_chunk_vectors
 from app.db.session import db_session
 from app.services.pdf_processor import validate_and_process_pdf
-from app.services.retrieval import compute_embeddings_sync
+from app.services.retrieval import build_sparse_vector, compute_embeddings_sync
 
 
 SAMPLE_DIR = REPO_ROOT / "sample_data"
@@ -404,23 +404,15 @@ def seed_demo_data() -> Dict[str, Any]:
 
                 qdrant_records = []
                 for chunk, emb in zip(processed.chunks, embeddings):
-                    chunk_row = DocumentChunk(
-                        org_id=org.id,
-                        doc_id=doc.id,
-                        filename=processed.filename,
-                        page_number=chunk.page_number,
-                        chunk_index=chunk.chunk_index,
-                        content=chunk.content,
-                    )
-                    db.add(chunk_row)
-                    db.flush()
+                    s_idx, s_val = build_sparse_vector(chunk.content)
                     qdrant_records.append(
                         {
-                            "chunk_id": chunk_row.id,
                             "page_number": chunk.page_number,
                             "chunk_index": chunk.chunk_index,
                             "content": chunk.content,
-                            "vector": emb,
+                            "dense_vector": emb,
+                            "sparse_indices": s_idx,
+                            "sparse_values": s_val,
                         }
                     )
 
