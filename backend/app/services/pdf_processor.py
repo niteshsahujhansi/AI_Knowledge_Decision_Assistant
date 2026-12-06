@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import uuid
@@ -14,6 +15,9 @@ from fastapi import HTTPException, status
 from pypdf import PdfReader
 
 from app.core.config import settings
+
+
+logger = logging.getLogger("akda.pdf")
 
 
 @dataclass
@@ -98,6 +102,7 @@ def validate_and_process_pdf(
 ) -> ProcessedPDF:
     """Validate mandatory limits, extract text per page, and save privately."""
     if not replacing and existing_doc_count >= settings.max_docs_per_org:
+        logger.warning("PDF rejected (doc limit): org=%s existing=%s max=%s", org_id, existing_doc_count, settings.max_docs_per_org)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -131,6 +136,7 @@ def validate_and_process_pdf(
         )
 
     if not raw_bytes.lstrip().startswith(b"%PDF-"):
+        logger.warning("PDF rejected (invalid header): org=%s filename=%r", org_id, safe_name)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid PDF file: missing %PDF header signature.",
@@ -162,6 +168,7 @@ def validate_and_process_pdf(
         )
 
     if page_count > settings.max_pages_per_pdf:
+        logger.warning("PDF rejected (page limit): org=%s filename=%r pages=%s", org_id, safe_name, page_count)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -195,6 +202,7 @@ def validate_and_process_pdf(
             chunk_counter += 1
 
     if not extracted_chunks:
+        logger.warning("PDF rejected (no extractable text): org=%s filename=%r pages=%s", org_id, safe_name, page_count)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Request
@@ -17,6 +18,7 @@ from app.services.pipeline import resolve_assistant_by_token
 
 
 router = APIRouter(prefix="/api/assistant", tags=["assistant"])
+logger = logging.getLogger("akda.assistant")
 
 
 def _build_assistant_bundle(request: Request, token: str) -> Dict[str, Any]:
@@ -62,6 +64,7 @@ def get_assistant_config(
         db.add(assistant)
         db.commit()
         db.refresh(assistant)
+        logger.info("Created initial assistant token for org=%s", current_org.id)
 
     bundle = _build_assistant_bundle(request, assistant.token)
     bundle["organization_name"] = current_org.name
@@ -85,6 +88,7 @@ def regenerate_assistant_token(
     else:
         assistant.token = new_token
     db.commit()
+    logger.info("Regenerated assistant token for org=%s", current_org.id)
 
     bundle = _build_assistant_bundle(request, new_token)
     bundle["organization_name"] = current_org.name

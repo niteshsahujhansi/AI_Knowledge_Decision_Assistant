@@ -46,6 +46,7 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "qdrant_url", "")
     monkeypatch.setattr(settings, "qdrant_path", str(tmp_path / "qdrant"))
     monkeypatch.setattr(settings, "auto_seed_demo", False)
+    monkeypatch.setattr(settings, "allow_local_fallback", True)
     monkeypatch.setattr(settings, "llm_provider", "local_fallback")
     monkeypatch.setattr(settings, "system1_provider", "local_system1")
 

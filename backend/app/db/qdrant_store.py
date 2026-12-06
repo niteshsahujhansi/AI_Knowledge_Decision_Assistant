@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
@@ -13,6 +15,7 @@ from app.core.config import settings
 
 
 _qdrant_client: QdrantClient | None = None
+logger = logging.getLogger("akda.qdrant")
 
 
 def close_qdrant() -> None:
@@ -34,6 +37,7 @@ def configure_qdrant(client: QdrantClient | None = None) -> QdrantClient:
         return _qdrant_client
 
     if settings.qdrant_url.strip():
+        logger.info("Connecting to Qdrant server at %s", settings.qdrant_url.strip())
         _qdrant_client = QdrantClient(
             url=settings.qdrant_url.strip(),
             api_key=settings.qdrant_api_key.strip() or None,
@@ -42,6 +46,7 @@ def configure_qdrant(client: QdrantClient | None = None) -> QdrantClient:
     else:
         qpath = Path(settings.qdrant_path)
         qpath.mkdir(parents=True, exist_ok=True)
+        logger.info("Opening embedded Qdrant storage at %s", qpath)
         _qdrant_client = QdrantClient(path=str(qpath))
     return _qdrant_client
 
@@ -66,6 +71,7 @@ def ensure_collection(vector_dim: int) -> str:
     cname = collection_name_for_dim(vector_dim)
     existing = {c.name for c in client.get_collections().collections}
     if cname not in existing:
+        logger.info("Creating Qdrant hybrid collection %s (dense=%s + sparse=IDF)", cname, vector_dim)
         client.create_collection(
             collection_name=cname,
             vectors_config={
@@ -125,7 +131,16 @@ def upsert_chunk_vectors(
         )
         for rec in records
     ]
+    t0 = time.perf_counter()
     client.upsert(collection_name=cname, points=points, wait=True)
+    logger.info(
+        "[Indexing: Qdrant Upsert] org=%s doc=%s collection=%s points=%s latency_ms=%.1f",
+        org_id,
+        doc_id,
+        cname,
+        len(points),
+        (time.perf_counter() - t0) * 1000,
+    )
 
 
 def hybrid_search_org(
@@ -143,9 +158,11 @@ def hybrid_search_org(
         return []
     vector_dim = len(dense_vector)
     cname = collection_name_for_dim(vector_dim)
+    t0 = time.perf_counter()
     client = get_qdrant_client()
     existing = {c.name for c in client.get_collections().collections}
     if cname not in existing:
+        logger.info("[Retrieval Phase 3/4: Qdrant Hybrid RRF] org=%s collection=%s skipped (not initialized)", org_id, cname)
         return []
 
     tenant_filter = qm.Filter(
@@ -201,6 +218,17 @@ def hybrid_search_org(
                 "dense_vector": vec_map.get("dense", []),
             }
         )
+    top_rrf = candidates[0]["rrf_score"] if candidates else 0.0
+    logger.info(
+        "[Retrieval Phase 3/4: Qdrant Hybrid RRF] org=%s collection=%s prefetches=%s prefetch_limit=%s hits=%s top_rrf=%.4f latency_ms=%.1f",
+        org_id,
+        cname,
+        len(prefetches),
+        prefetch_limit,
+        len(candidates),
+        top_rrf,
+        (time.perf_counter() - t0) * 1000,
+    )
     return candidates
 
 

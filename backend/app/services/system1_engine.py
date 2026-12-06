@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
+import time
 from typing import Any, Dict, List
 
 import httpx
+from fastapi import HTTPException, status
 
 from app.core.config import settings
 from app.services.llm_provider import DecisionTask
 from app.services.retrieval import RetrievedChunk, tokenize
+
+
+logger = logging.getLogger("akda.system1")
 
 
 def _softmax(logits: List[float]) -> List[float]:
@@ -430,47 +436,245 @@ async def _call_typesafe_jev(
     }
 
 
+_LAYA_AGENT = None
+
+
+def _get_laya_agent():
+    global _LAYA_AGENT
+    if _LAYA_AGENT is None:
+        from laya import Agent  # type: ignore  # pragma: no cover
+
+        _LAYA_AGENT = Agent(settings.laya_model_name)
+    return _LAYA_AGENT
+
+
+def _format_laya_state(
+    chunks: List[RetrievedChunk],
+    extracted_facts: Dict[str, Any],
+) -> str:
+    """Format user facts cleanly (avoiding raw Python True/False tokens) alongside top policy excerpts."""
+    fact_parts: List[str] = []
+    for k, v in extracted_facts.items():
+        if isinstance(v, bool):
+            fact_parts.append(f"{k}={'yes' if v else 'no'}")
+        else:
+            fact_parts.append(f"{k}={v}")
+    facts_line = ", ".join(fact_parts) if fact_parts else "none"
+    excerpts = "\n\n".join(f"[{c.citation}] {c.content}" for c in chunks[:4])
+    return f"Applicant / User Facts: {facts_line}\n\nPolicy Excerpts:\n{excerpts}"
+
+
+def _build_laya_question_spec(task: DecisionTask) -> Dict[str, Any]:
+    if task.decision_type == "boolean":
+        # Avoid "true"/"false" keys colliding with boolean fact values; frame disqualifiers affirmatively.
+        if task.role == "disqualifier":
+            return {
+                "type": "choice",
+                "instructions": (
+                    f"Does a policy prohibition, exclusion, or non-stacking rule block or disqualify "
+                    f"this applicant? ({task.prompt})"
+                ),
+                "criteria": {
+                    "disqualified": "yes, a prohibition, exclusion, or disqualifier blocks eligibility",
+                    "permitted": "no disqualifier applies and the applicant is allowed",
+                },
+            }
+        return {
+            "type": "choice",
+            "instructions": task.prompt,
+            "criteria": {
+                "pass": "requirement satisfied and permitted by the policy",
+                "fail": "requirement not met or fails policy threshold",
+            },
+        }
+    if task.decision_type in ("choice", "classification"):
+        opts = task.options or ["Eligible", "Ineligible"]
+        return {
+            "type": "choice",
+            "instructions": task.prompt,
+            "criteria": {o: o for o in opts},
+        }
+    # score
+    s_min, s_max = (task.scale[0], task.scale[1]) if len(task.scale) == 2 else (1, 5)
+    return {
+        "type": "score",
+        "instructions": task.prompt,
+        "criteria": [str(i) for i in range(s_min, s_max + 1)],
+    }
+
+
+def _parse_laya_response(task: DecisionTask, answers: Dict[str, Any], engine: str) -> Dict[str, Any]:
+    ans = answers.get(task.id, answers.get("q", {}))
+    probs = ans.get("probabilities") or ans.get("distribution") or {}
+    if task.decision_type == "boolean":
+        raw_choice = str(ans.get("choice", ans.get("value", "fail"))).lower().strip()
+        val = raw_choice in ("pass", "permitted", "true", "yes")
+        if "pass" in probs:
+            p_true = float(probs["pass"])
+        elif "permitted" in probs:
+            p_true = float(probs["permitted"])
+        elif "true" in probs:
+            p_true = float(probs["true"])
+        else:
+            p_true = float(ans.get("probability", 0.8 if val else 0.2))
+        return {
+            "id": task.id,
+            "decision_type": "boolean",
+            "role": task.role,
+            "prompt": task.prompt,
+            "value": val,
+            "probability": round(p_true, 4),
+            "confidence": round(max(p_true, 1.0 - p_true), 4),
+            "engine": engine,
+        }
+    if task.decision_type == "score":
+        raw_val = ans.get("score", ans.get("expected_value", ans.get("value", 3)))
+        try:
+            num_val = float(raw_val)
+            # Laya's score primitive returns 0-indexed scores (0..N-1) even for ["1".."5"] criteria
+            if isinstance(probs, dict) and "0" in probs and task.scale and task.scale[0] == 1:
+                num_val += 1.0
+        except Exception:
+            num_val = 3.0
+        conf = float(
+            ans.get(
+                "answer_confidence",
+                max(probs.values()) if isinstance(probs, dict) and probs else ans.get("confidence", 0.75),
+            )
+        )
+        return {
+            "id": task.id,
+            "decision_type": "score",
+            "role": task.role,
+            "prompt": task.prompt,
+            "value": round(num_val, 2),
+            "expected_value": round(num_val, 2),
+            "confidence": round(conf, 4),
+            "distribution": probs,
+            "engine": engine,
+        }
+    val = ans.get("choice", ans.get("value", (task.options or ["unknown"])[0]))
+    default_prob = probs.get(val, 0.75) if isinstance(probs, dict) else 0.75
+    conf = float(ans.get("answer_confidence", default_prob))
+    return {
+        "id": task.id,
+        "decision_type": task.decision_type,
+        "role": task.role,
+        "prompt": task.prompt,
+        "value": val,
+        "confidence": round(conf, 4),
+        "distribution": probs,
+        "engine": engine,
+    }
+
+
+async def _call_laya_cloud_batch(
+    tasks: List[DecisionTask],
+    chunks: List[RetrievedChunk],
+    extracted_facts: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Call a remote hosted Laya HTTP endpoint once for all tasks in a single forward pass."""
+    state_text = _format_laya_state(chunks, extracted_facts)
+    headers = {"Content-Type": "application/json"}
+    if settings.laya_api_key.strip():
+        headers["Authorization"] = f"Bearer {settings.laya_api_key.strip()}"
+
+    payload = {
+        "state": state_text,
+        "questions": {t.id: _build_laya_question_spec(t) for t in tasks},
+    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(settings.laya_api_url.strip(), headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    answers = data.get("answers", data)
+    return [_parse_laya_response(t, answers, engine="laya_cloud") for t in tasks]
+
+
+async def _call_laya_cloud(
+    task: DecisionTask,
+    chunks: List[RetrievedChunk],
+    extracted_facts: Dict[str, Any],
+) -> Dict[str, Any]:
+    results = await _call_laya_cloud_batch([task], chunks, extracted_facts)
+    return results[0]
+
+
 async def _evaluate_single_task(
     task: DecisionTask,
     chunks: List[RetrievedChunk],
     extracted_facts: Dict[str, Any],
 ) -> Dict[str, Any]:
     provider = settings.resolved_system1_provider()
-    if provider == "typesafe_jev" and settings.typesafe_api_key.strip():
+    if provider == "unconfigured":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "No external System 1 decision model is configured and ALLOW_LOCAL_FALLBACK=false. "
+                "Configure TYPESAFE_API_KEY, LAYA_API_URL, enable local Laya (ENABLE_LAYA_LOCAL=true), "
+                "or set ALLOW_LOCAL_FALLBACK=true."
+            ),
+        )
+
+    if provider == "typesafe_jev":
         try:
+            if not settings.typesafe_api_key.strip():
+                raise RuntimeError("TYPESAFE_API_KEY is missing.")
             return await _call_typesafe_jev(task, chunks, extracted_facts)
-        except Exception:
+        except Exception as exc:
+            logger.warning("TypeSafe Jev task=%s failed (allow_local_fallback=%s): %s", task.id, settings.allow_local_fallback, exc)
+            if not settings.allow_local_fallback:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"System 1 provider 'typesafe_jev' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+                )
             res = _local_system1_evaluate(task, chunks, extracted_facts)
             res["engine"] = "typesafe_jev->local_system1"
             return res
 
+    if provider == "laya_cloud":
+        try:
+            if not settings.laya_api_url.strip():
+                raise RuntimeError("LAYA_API_URL is missing.")
+            return await _call_laya_cloud(task, chunks, extracted_facts)
+        except Exception as exc:
+            logger.warning("Laya Cloud task=%s failed (allow_local_fallback=%s): %s", task.id, settings.allow_local_fallback, exc)
+            if not settings.allow_local_fallback:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"System 1 provider 'laya_cloud' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+                )
+            res = _local_system1_evaluate(task, chunks, extracted_facts)
+            res["engine"] = "laya_cloud->local_system1"
+            return res
+
     if provider == "laya":
         try:
-            import laya  # type: ignore  # pragma: no cover
-
-            context_text = "\n".join(f"[{c.citation}] {c.content}" for c in chunks[:3])
-            if hasattr(laya, "decide"):
-                out = await asyncio.to_thread(
-                    laya.decide,
-                    state={"facts": extracted_facts, "context": context_text},
-                    question=task.prompt,
-                    decision_type=task.decision_type,
-                    options=task.options,
+            agent = _get_laya_agent()
+            state_text = _format_laya_state(chunks, extracted_facts)
+            out = await asyncio.to_thread(
+                agent.predict,
+                state_text,
+                {task.id: _build_laya_question_spec(task)},
+            )
+            return _parse_laya_response(task, out.get("answers", out), engine="laya")
+        except Exception as exc:
+            logger.warning("Local Laya task=%s failed (allow_local_fallback=%s): %s", task.id, settings.allow_local_fallback, exc)
+            if not settings.allow_local_fallback:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"System 1 provider 'laya' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
                 )
-                return {
-                    "id": task.id,
-                    "decision_type": task.decision_type,
-                    "role": task.role,
-                    "prompt": task.prompt,
-                    "value": out.get("value"),
-                    "confidence": float(out.get("confidence", 0.8)),
-                    "distribution": out.get("distribution", {}),
-                    "engine": "laya",
-                }
-        except Exception:
             res = _local_system1_evaluate(task, chunks, extracted_facts)
             res["engine"] = "laya->local_system1"
             return res
+
+    if provider != "local_system1":
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unsupported System 1 provider '{provider}'.",
+        )
 
     return await asyncio.to_thread(_local_system1_evaluate, task, chunks, extracted_facts)
 
@@ -482,4 +686,28 @@ async def evaluate_decisions_parallel(
 ) -> List[Dict[str, Any]]:
     if not tasks:
         return []
-    return list(await asyncio.gather(*[_evaluate_single_task(t, chunks, extracted_facts) for t in tasks]))
+    t0 = time.perf_counter()
+    provider = settings.resolved_system1_provider()
+    if provider == "laya_cloud":
+        try:
+            if not settings.laya_api_url.strip():
+                raise RuntimeError("LAYA_API_URL is missing.")
+            results = await _call_laya_cloud_batch(tasks, chunks, extracted_facts)
+            logger.debug("System 1 batch provider=laya_cloud tasks=%s latency_ms=%.1f", len(results), (time.perf_counter() - t0) * 1000)
+            return results
+        except Exception as exc:
+            logger.warning("Laya Cloud batch failed (allow_local_fallback=%s): %s", settings.allow_local_fallback, exc)
+            if not settings.allow_local_fallback:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"System 1 provider 'laya_cloud' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+                )
+            results = await asyncio.gather(
+                *[asyncio.to_thread(_local_system1_evaluate, t, chunks, extracted_facts) for t in tasks]
+            )
+            for r in results:
+                r["engine"] = "laya_cloud->local_system1"
+            return list(results)
+    results = list(await asyncio.gather(*[_evaluate_single_task(t, chunks, extracted_facts) for t in tasks]))
+    logger.debug("System 1 parallel provider=%s tasks=%s latency_ms=%.1f", provider, len(results), (time.perf_counter() - t0) * 1000)
+    return results

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
@@ -18,6 +19,26 @@ from app.services.retrieval import build_sparse_vector, compute_embeddings
 
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
+logger = logging.getLogger("akda.documents")
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    """Read uploaded bytes in chunks and abort early with 413 if file exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            logger.warning("Rejected oversized upload (>%s bytes)", max_bytes)
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"PDF exceeds the {settings.max_pdf_size_mb} MB limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _doc_to_dict(doc: Document) -> Dict[str, Any]:
@@ -62,7 +83,7 @@ async def upload_document(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     org_id = current_org.id
-    raw_bytes = await file.read()
+    raw_bytes = await _read_upload_bounded(file, settings.max_pdf_size_bytes)
 
     existing_count = db.execute(
         select(func.count(Document.id)).where(Document.org_id == org_id)
@@ -89,8 +110,12 @@ async def upload_document(
 
     try:
         embeddings = await compute_embeddings([c.content for c in processed.chunks])
+    except HTTPException:
+        remove_stored_file(processed.storage_path)
+        raise
     except Exception as exc:
         remove_stored_file(processed.storage_path)
+        logger.exception("Embedding computation failed for org=%s filename=%r", org_id, processed.filename)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to index document embeddings: {exc}",
@@ -133,6 +158,7 @@ async def upload_document(
             }
         )
 
+    vectors_upserted = False
     try:
         upsert_chunk_vectors(
             org_id=org_id,
@@ -140,10 +166,27 @@ async def upload_document(
             filename=processed.filename,
             records=qdrant_records,
         )
+        vectors_upserted = True
         db.commit()
         db.refresh(doc)
+        logger.info(
+            "Indexed PDF org=%s doc_id=%s filename=%r pages=%s chunks=%s dim=%s replaced_doc_id=%s",
+            org_id,
+            doc.id,
+            processed.filename,
+            doc.page_count,
+            doc.chunk_count,
+            vector_dim,
+            replace_doc_id,
+        )
     except Exception as exc:
         db.rollback()
+        logger.exception("Failed to persist document vectors/metadata org=%s filename=%r", org_id, processed.filename)
+        if vectors_upserted:
+            try:
+                delete_document_vectors(org_id=org_id, doc_id=doc.id, vector_dim=vector_dim)
+            except Exception as cleanup_exc:
+                logger.warning("Failed to roll back Qdrant vectors for org=%s doc=%s: %s", org_id, doc.id, cleanup_exc)
         remove_stored_file(processed.storage_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -151,7 +194,10 @@ async def upload_document(
         )
 
     if old_doc is not None:
-        delete_document_vectors(org_id=org_id, doc_id=replace_doc_id, vector_dim=old_vector_dim)
+        try:
+            delete_document_vectors(org_id=org_id, doc_id=replace_doc_id, vector_dim=old_vector_dim)
+        except Exception as cleanup_exc:
+            logger.warning("Failed to delete replaced Qdrant vectors for org=%s doc=%s: %s", org_id, replace_doc_id, cleanup_exc)
         if old_storage_path:
             remove_stored_file(old_storage_path)
 
@@ -179,6 +225,10 @@ def delete_document(
 
     db.delete(doc)
     db.commit()
-    delete_document_vectors(org_id=current_org.id, doc_id=doc_id, vector_dim=vector_dim)
+    try:
+        delete_document_vectors(org_id=current_org.id, doc_id=doc_id, vector_dim=vector_dim)
+    except Exception as cleanup_exc:
+        logger.warning("Failed to delete Qdrant vectors for org=%s doc=%s: %s", current_org.id, doc_id, cleanup_exc)
     remove_stored_file(storage_path)
+    logger.info("Deleted document org=%s doc_id=%s filename=%r", current_org.id, doc_id, filename)
     return {"message": f"Deleted '{filename}' from SQLAlchemy and Qdrant."}

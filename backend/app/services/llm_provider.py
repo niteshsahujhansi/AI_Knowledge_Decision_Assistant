@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 import httpx
+from fastapi import HTTPException, status
 
 from app.core.config import settings
 from app.services.retrieval import RetrievedChunk, tokenize
+
+
+logger = logging.getLogger("akda.llm")
 
 
 @dataclass
@@ -69,7 +75,8 @@ Return STRICT JSON with this exact schema:
 Always include at least:
 1. A "classification" task (role: "question_type") categorizing the question.
 2. A "score" task (role: "evidence_support", scale: [1, 5]) measuring how strongly the retrieved context supports answering the question.
-For multi-condition or eligibility/policy-applicability questions, also decompose EACH condition into its own independent "boolean" task (role: "eligibility_gate" or "disqualifier") and, when applicable, a "choice" task (role: "policy_tier") for which policy tier/category applies."""
+For multi-condition or eligibility/policy-applicability questions, also decompose EACH condition into its own independent "boolean" task (role: "eligibility_gate" or "disqualifier") and, when applicable, a "choice" task (role: "policy_tier") for which policy tier/category applies.
+IMPORTANT: Phrase every "boolean" prompt so that true = user PASSES / SATISFIES / IS PERMITTED by the policy, and false = user FAILS / IS DISQUALIFIED (e.g. "Is a student with an existing sports scholarship permitted to receive the Merit Scholarship?")."""
 
 
 ANSWER_SYSTEM_PROMPT = """You are the Grounded Answer Synthesis module (System 2 NLG) of an organization's AI Knowledge & Decision Assistant.
@@ -78,7 +85,7 @@ You MUST follow these strict rules:
 2. Never invent policies, numbers, exceptions, or external facts not present in the excerpts.
 3. If the combined decision says grounded=false or the excerpts do not contain the answer, clearly state that the organization's knowledge base does not contain that information.
 4. Cite exact document references inline using the format: (Filename.pdf — Page N).
-5. Present multi-condition decision outcomes clearly, explaining each evaluated condition and the final combined verdict."""
+5. Present multi-condition decision outcomes clearly, explaining each evaluated condition and the final combined verdict. If any System 1 condition has low confidence (< 0.60) or uncertain_conditions > 0, double-check that condition directly against the Retrieved Knowledge Excerpts so the final answer strictly obeys the written policy."""
 
 
 async def _call_openai_json(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
@@ -170,14 +177,23 @@ async def _call_compat_text(system_prompt: str, user_prompt: str) -> str:
         return resp.json()["choices"][0]["message"]["content"].strip()
 
 
+def _extract_gemini_text(data: Dict[str, Any]) -> str:
+    parts = data["candidates"][0]["content"]["parts"]
+    texts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+    if not texts:
+        texts = [p["text"] for p in parts if "text" in p]
+    return "".join(texts).strip()
+
+
 async def _call_gemini_json(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key.strip()}"
+        f"{settings.gemini_model}:generateContent"
     )
     async with httpx.AsyncClient(timeout=25.0) as client:
         resp = await client.post(
             url,
+            headers={"x-goog-api-key": settings.gemini_api_key.strip()},
             json={
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -185,17 +201,18 @@ async def _call_gemini_json(system_prompt: str, user_prompt: str) -> Dict[str, A
             },
         )
         resp.raise_for_status()
-        return json.loads(resp.json()["candidates"][0]["content"]["parts"][0]["text"])
+        return json.loads(_extract_gemini_text(resp.json()))
 
 
 async def _call_gemini_text(system_prompt: str, user_prompt: str) -> str:
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key.strip()}"
+        f"{settings.gemini_model}:generateContent"
     )
     async with httpx.AsyncClient(timeout=25.0) as client:
         resp = await client.post(
             url,
+            headers={"x-goog-api-key": settings.gemini_api_key.strip()},
             json={
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
@@ -203,7 +220,7 @@ async def _call_gemini_text(system_prompt: str, user_prompt: str) -> str:
             },
         )
         resp.raise_for_status()
-        return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return _extract_gemini_text(resp.json())
 
 
 def _extract_facts_locally(question: str) -> Dict[str, Any]:
@@ -405,9 +422,23 @@ def _local_contextualize_and_split(question: str, history: List[Dict[str, str]])
     )
 
 
+def _resolve_llm_or_raise() -> str:
+    provider = settings.resolved_llm_provider()
+    if provider == "unconfigured":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "No LLM API key is configured and ALLOW_LOCAL_FALLBACK=false. "
+                "Configure OPENAI_API_KEY, GEMINI_API_KEY, or OPENAI_COMPAT_BASE_URL, "
+                "or set ALLOW_LOCAL_FALLBACK=true."
+            ),
+        )
+    return provider
+
+
 async def contextualize_and_split_query(question: str, history: List[Dict[str, str]]) -> QueryPlan:
     local_plan = _local_contextualize_and_split(question, history)
-    provider = settings.resolved_llm_provider()
+    provider = _resolve_llm_or_raise()
     if provider == "local_fallback" or (not history and len(local_plan.sub_queries) == 1):
         return local_plan
 
@@ -434,7 +465,13 @@ async def contextualize_and_split_query(question: str, history: List[Dict[str, s
             merged_facts=merged_facts,
             is_follow_up=is_fu,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("Contextualize call failed provider=%s allow_local_fallback=%s: %s", provider, settings.allow_local_fallback, exc)
+        if not settings.allow_local_fallback:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"LLM provider '{provider}' failed during query contextualization and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+            )
         return local_plan
 
 
@@ -646,7 +683,7 @@ async def understand_and_decompose(
     chunks: List[RetrievedChunk],
     override_facts: Dict[str, Any] | None = None,
 ) -> QuestionAnalysis:
-    provider = settings.resolved_llm_provider()
+    provider = _resolve_llm_or_raise()
     if provider == "local_fallback":
         return _local_decompose(question, chunks, override_facts=override_facts)
 
@@ -656,6 +693,7 @@ async def understand_and_decompose(
         f"Retrieved Excerpts (for vocabulary/schema alignment only):\n{context_preview}"
     )
 
+    t0 = time.perf_counter()
     try:
         if provider == "openai":
             data = await _call_openai_json(DECOMPOSE_SYSTEM_PROMPT, user_prompt)
@@ -664,7 +702,7 @@ async def understand_and_decompose(
         elif provider == "openai_compatible":
             data = await _call_compat_json(DECOMPOSE_SYSTEM_PROMPT, user_prompt)
         else:
-            return _local_decompose(question, chunks)
+            raise RuntimeError(f"Unsupported LLM provider '{provider}'.")
 
         tasks: List[DecisionTask] = []
         for i, raw_t in enumerate(data.get("decision_tasks", []), start=1):
@@ -684,10 +722,20 @@ async def understand_and_decompose(
                 )
             )
         if not tasks:
+            if not settings.allow_local_fallback:
+                raise RuntimeError(f"LLM provider '{provider}' returned no structured decision tasks.")
             return _local_decompose(question, chunks, override_facts=override_facts)
 
         merged = dict(override_facts or {})
         merged.update(dict(data.get("extracted_facts") or _extract_facts_locally(question)))
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        logger.debug(
+            "LLM Stage 1 decompose provider=%s question_type=%s tasks=%s latency_ms=%s",
+            provider,
+            data.get("question_type", "direct_info"),
+            len(tasks),
+            elapsed_ms,
+        )
         return QuestionAnalysis(
             question_type=str(data.get("question_type", "direct_info")),
             intent_summary=str(data.get("intent_summary", question)),
@@ -696,7 +744,13 @@ async def understand_and_decompose(
             decision_tasks=tasks,
             provider_used=provider,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("LLM Stage 1 failed provider=%s allow_local_fallback=%s: %s", provider, settings.allow_local_fallback, exc)
+        if not settings.allow_local_fallback:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"LLM provider '{provider}' failed during question decomposition and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+            )
         fallback = _local_decompose(question, chunks, override_facts=override_facts)
         fallback.provider_used = f"{provider}->local_fallback"
         return fallback
@@ -800,7 +854,7 @@ async def generate_grounded_answer(
             "grounding_guard",
         )
 
-    provider = settings.resolved_llm_provider()
+    provider = _resolve_llm_or_raise()
     if provider == "local_fallback":
         return (
             _local_generate_answer(
@@ -818,15 +872,25 @@ async def generate_grounded_answer(
         f"Retrieved Knowledge Excerpts:\n{excerpts}"
     )
 
+    t0 = time.perf_counter()
     try:
         if provider == "openai":
-            return await _call_openai_text(ANSWER_SYSTEM_PROMPT, user_prompt), provider
-        if provider == "gemini":
-            return await _call_gemini_text(ANSWER_SYSTEM_PROMPT, user_prompt), provider
-        if provider == "openai_compatible":
-            return await _call_compat_text(ANSWER_SYSTEM_PROMPT, user_prompt), provider
-    except Exception:
-        pass
+            text = await _call_openai_text(ANSWER_SYSTEM_PROMPT, user_prompt)
+        elif provider == "gemini":
+            text = await _call_gemini_text(ANSWER_SYSTEM_PROMPT, user_prompt)
+        elif provider == "openai_compatible":
+            text = await _call_compat_text(ANSWER_SYSTEM_PROMPT, user_prompt)
+        else:
+            raise RuntimeError(f"Unsupported LLM provider '{provider}'.")
+        logger.debug("LLM Stage 2 synthesis provider=%s latency_ms=%.1f", provider, (time.perf_counter() - t0) * 1000)
+        return text, provider
+    except Exception as exc:
+        logger.warning("LLM Stage 2 failed provider=%s allow_local_fallback=%s: %s", provider, settings.allow_local_fallback, exc)
+        if not settings.allow_local_fallback:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"LLM provider '{provider}' failed during answer generation and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+            )
 
     return (
         _local_generate_answer(

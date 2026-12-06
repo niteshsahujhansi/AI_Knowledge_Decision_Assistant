@@ -210,3 +210,242 @@ def test_compound_multi_question_splitting(client):
     assert len(data["pipeline_trace"]["sub_queries"]) == 2
     pages = {c["page_number"] for c in data["citations"] if c["filename"] == "Campus_Housing_Policy.pdf"}
     assert {1, 2}.issubset(pages)
+
+
+def test_allow_local_fallback_false_disables_local_modes(client, monkeypatch):
+    from app.core.config import settings
+
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+
+    # 1. With allow_local_fallback=False and no API keys in auto mode -> 503
+    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    monkeypatch.setattr(settings, "llm_provider", "auto")
+    monkeypatch.setattr(settings, "system1_provider", "auto")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "openai_compat_base_url", "")
+    monkeypatch.setattr(settings, "typesafe_api_key", "")
+    monkeypatch.setattr(settings, "laya_api_url", "")
+    monkeypatch.setattr(settings, "laya_api_key", "")
+    monkeypatch.setattr(settings, "enable_laya_local", False)
+
+    health = client.get("/api/health").json()
+    assert health["allow_local_fallback"] is False
+    assert health["llm_provider"] == "unconfigured"
+    assert health["system1_provider"] == "unconfigured"
+
+    resp_unconf = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What are the quiet hours?"},
+    )
+    assert resp_unconf.status_code == 503
+    assert "ALLOW_LOCAL_FALLBACK=false" in resp_unconf.json()["detail"]
+
+    # 2. With allow_local_fallback=False and a failing external LLM call -> 502 (no silent fallback)
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-invalid-test-key")
+
+    async def failing_openai(*args, **kwargs):
+        raise RuntimeError("Simulated OpenAI outage")
+
+    monkeypatch.setattr("app.services.llm_provider._call_openai_json", failing_openai)
+    resp_llm_fail = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What are the quiet hours?"},
+    )
+    assert resp_llm_fail.status_code == 502
+    assert "local fallback is disabled" in resp_llm_fail.json()["detail"]
+
+    # 3. With allow_local_fallback=False, valid/mocked LLM, and failing System 1 -> 502
+    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
+    monkeypatch.setattr(settings, "system1_provider", "typesafe_jev")
+    monkeypatch.setattr(settings, "typesafe_api_key", "fake-typesafe-key")
+
+    async def ok_gemini_json(*args, **kwargs):
+        return {
+            "question_type": "direct_info",
+            "intent_summary": "Check quiet hours",
+            "extracted_facts": {},
+            "requires_structured_decisions": True,
+            "decision_tasks": [
+                {
+                    "id": "d1",
+                    "decision_type": "score",
+                    "role": "evidence_support",
+                    "prompt": "How strong is the evidence?",
+                    "scale": [1, 5],
+                }
+            ],
+        }
+
+    async def failing_jev(*args, **kwargs):
+        raise RuntimeError("Simulated TypeSafe Jev outage")
+
+    monkeypatch.setattr("app.services.llm_provider._call_gemini_json", ok_gemini_json)
+    monkeypatch.setattr("app.services.system1_engine._call_typesafe_jev", failing_jev)
+
+    resp_s1_fail = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What are the quiet hours?"},
+    )
+    assert resp_s1_fail.status_code == 502
+    assert "typesafe_jev" in resp_s1_fail.json()["detail"]
+
+    # Upstream 502/503 outages must be recorded in UsageLog errors telemetry
+    h_login = client.post(
+        "/api/auth/login",
+        json={"email": "admin@horizon.edu", "password": "HorizonDemo123!"},
+    ).json()
+    usage = client.get(
+        "/api/usage",
+        headers={"Authorization": f"Bearer {h_login['access_token']}"},
+    ).json()
+    assert usage["summary"]["errors"] >= 2
+
+
+def test_laya_cloud_provider_path(client, monkeypatch):
+    from app.core.config import settings
+
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+
+    monkeypatch.setattr(settings, "llm_provider", "local_fallback")
+    monkeypatch.setattr(settings, "allow_local_fallback", True)
+    monkeypatch.setattr(settings, "system1_provider", "laya_cloud")
+    monkeypatch.setattr(settings, "laya_api_url", "https://example.hf.space/v1/decide")
+
+    async def fake_laya_cloud_batch(tasks, chunks, extracted_facts):
+        from app.services.system1_engine import _parse_laya_response
+
+        fake_answers = {}
+        for task in tasks:
+            if task.decision_type == "score":
+                fake_answers[task.id] = {"score": 4.2, "answer_confidence": 0.88}
+            elif task.decision_type == "boolean":
+                fake_answers[task.id] = {"choice": "true", "probabilities": {"true": 0.91, "false": 0.09}}
+            else:
+                val = (task.options or ["direct_info"])[0]
+                fake_answers[task.id] = {"choice": val, "confidence": 0.12, "answer_confidence": 0.86}
+        return [_parse_laya_response(t, fake_answers, engine="laya_cloud") for t in tasks]
+
+    monkeypatch.setattr("app.services.system1_engine._call_laya_cloud_batch", fake_laya_cloud_batch)
+
+    resp = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What are the quiet hours in residence halls?"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["grounded"] is True
+    assert data["pipeline_trace"]["system1_engine"] == "laya_cloud"
+    cls_dec = [d for d in data["pipeline_trace"]["parallel_decisions"] if d["decision_type"] == "classification"][0]
+    assert cls_dec["confidence"] == 0.86
+
+
+def test_laya_low_confidence_disqualifier_and_gemini_embeddings_strict(client, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    import httpx
+    from app.core.config import settings
+    from app.services.retrieval import compute_embeddings
+    from app.services.system1_engine import _parse_laya_response
+    from app.services.llm_provider import DecisionTask
+
+    # 1. Verify _parse_laya_response handles pass/fail labels and pipeline flags low-confidence booleans
+    task = DecisionTask(
+        id="d_disq",
+        decision_type="boolean",
+        role="disqualifier",
+        prompt="Is a student with an existing sports scholarship permitted?",
+    )
+    parsed_fail = _parse_laya_response(
+        task,
+        {"d_disq": {"choice": "fail", "probabilities": {"pass": 0.12, "fail": 0.88}}},
+        engine="laya_cloud",
+    )
+    assert parsed_fail["value"] is False
+    assert parsed_fail["confidence"] == 0.88
+
+    parsed_uncertain = _parse_laya_response(
+        task,
+        {"d_disq": {"choice": "pass", "probabilities": {"pass": 0.54, "fail": 0.46}}},
+        engine="laya_cloud",
+    )
+    assert parsed_uncertain["confidence"] == 0.54
+
+    # 2. Verify Gemini embeddings fail loudly with 502 when allow_local_fallback=False
+    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-key")
+
+    async def boom_post(*args, **kwargs):
+        raise httpx.ConnectError("simulated network outage")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", boom_post)
+    try:
+        asyncio.run(compute_embeddings(["test policy chunk"]))
+        assert False, "Expected HTTPException 502 when Gemini embeddings fail in strict mode"
+    except HTTPException as exc:
+        assert exc.status_code == 502
+        assert "Gemini embeddings failed" in exc.detail
+
+
+def test_request_id_header_and_structured_logging(client, caplog):
+    import json
+    import logging
+    from app.core.logging_config import JsonLogFormatter, RequestContextFilter, request_id_var
+
+    # 1. Verify middleware generates X-Request-ID when absent and echoes provided one
+    r_auto = client.get("/api/health")
+    assert r_auto.status_code == 200
+    assert r_auto.headers.get("X-Request-ID")
+    assert r_auto.headers.get("X-Process-Time-Ms")
+
+    with caplog.at_level(logging.INFO, logger="akda"):
+        r_custom = client.get("/api/auth/me", headers={"X-Request-ID": "req-trace-42"})
+        assert r_custom.status_code == 401
+        assert r_custom.headers.get("X-Request-ID") == "req-trace-42"
+
+    # 2. Verify JSON formatter + RequestContextFilter injects correlation ID
+    tok = request_id_var.set("req-json-99")
+    try:
+        record = logging.LogRecord(
+            name="akda.test",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="Test structured log %s",
+            args=("ok",),
+            exc_info=None,
+        )
+        assert RequestContextFilter().filter(record) is True
+        formatted = json.loads(JsonLogFormatter().format(record))
+        assert formatted["request_id"] == "req-json-99"
+        assert formatted["level"] == "INFO"
+        assert formatted["message"] == "Test structured log ok"
+    finally:
+        request_id_var.reset(tok)
+
+    # 3. Verify all retrieval phase logs are emitted at INFO level during /api/ask
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="akda"):
+        ask_resp = client.post(
+            "/api/ask",
+            headers={"X-Request-ID": "req-ret-phases"},
+            json={"token": h_ast, "question": "What are the quiet hours and are pets allowed?"},
+        )
+    assert ask_resp.status_code == 200
+    messages = "\n".join(caplog.messages)
+    for expected_phase in (
+        "[Retrieval Phase 0: Query Plan]",
+        "[Retrieval Phase 0: Multi-Query Fanout]",
+        "[Retrieval Phase 1/4: Index Lookup]",
+        "[Retrieval Phase 2/4: Query Vectorization]",
+        "[Retrieval Phase 2/4: Dense Query Embedding]",
+        "[Retrieval Phase 3/4: Qdrant Hybrid RRF]",
+        "[Retrieval Phase 4/4: Rerank & Score]",
+        "[Retrieval Phase 0: Merge & Deduplicate]",
+    ):
+        assert expected_phase in messages, f"Missing retrieval phase log: {expected_phase}"

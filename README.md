@@ -19,6 +19,7 @@ AI_Knowledge_Decision_Assistant/
 │   │   ├── main.py                  # FastAPI entrypoint, CORS, lifespan, routers
 │   │   ├── core/
 │   │   │   ├── config.py            # Pydantic Settings (SQLAlchemy, Qdrant, LLM, System 1, limits)
+│   │   │   ├── logging_config.py    # Structured text/JSON logging + X-Request-ID context filter
 │   │   │   └── security.py          # PBKDF2-HMAC-SHA256, HMAC adm_ sessions, opaque ast_ tokens
 │   │   ├── db/
 │   │   │   ├── models.py            # SQLAlchemy 2.0 ORM (Organization, Assistant, Document, UsageLog)
@@ -46,6 +47,7 @@ AI_Knowledge_Decision_Assistant/
 │       │   └── external-demo/       # Simulated external webpage embedding iframe + JS widget
 │       ├── components/              # AuthView, DashboardView, ConfirmDialog, VisitorChat
 │       └── lib/api.ts               # Typed API client
+├── laya_space/                      # Optional free Hugging Face Docker Space for cloud Laya System 1
 └── sample_data/
     ├── test_questions.json          # 15 test questions across 2 orgs & all categories
     └── pdfs/                        # 6 multi-page sample PDFs (Horizon University & NovaCloud HR)
@@ -68,13 +70,14 @@ cp .env.example .env
   - **Option A (Docker Qdrant Server):** Run `docker compose up -d qdrant` and set `QDRANT_URL=http://localhost:6333` in `.env`.
   - **Option B (Zero-Setup Local Qdrant):** Leave `QDRANT_URL=` empty; `qdrant-client` stores vectors locally under `./data/qdrant`.
 - **SQLAlchemy ORM**: Defaults to `DATABASE_URL=sqlite:///./data/app.db` (or set a PostgreSQL URL).
-- **LLM & System 1**: Leave API keys empty to run immediately with `local_fallback` + calibrated `local_system1`, or configure `OPENAI_API_KEY`, `GEMINI_API_KEY`, `TYPESAFE_API_KEY`, or `ENABLE_LAYA_LOCAL=true`.
+- **LLM & System 1**: Leave API keys empty with `ALLOW_LOCAL_FALLBACK=true` (default) to run immediately with `local_fallback` + calibrated `local_system1`, or configure `OPENAI_API_KEY`, `GEMINI_API_KEY` (`GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`), `TYPESAFE_API_KEY`, `LAYA_API_URL` (deployable for free via `laya_space/` on Hugging Face Spaces), or `ENABLE_LAYA_LOCAL=true`. Set `ALLOW_LOCAL_FALLBACK=false` in strict mode to disable all local fallbacks and fail loudly (`502`/`503`) if external keys are missing or unreachable.
 
 ### 2. Start the FastAPI Backend (Terminal 1)
 ```bash
 cd backend
 pip install -r requirements.txt
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+# or run directly: python app/main.py
 ```
 
 ### 3. Start the Next.js Frontend (Terminal 2)
@@ -108,7 +111,7 @@ flowchart LR
 
     subgraph S1Group["Parallel System 1 Decisions (asyncio.gather)"]
         S1Cls["Classification"]
-        S1Bool["Boolean / Noul"]
+        S1Bool["Boolean"]
         S1Choice["Choice"]
         S1Score["Score (1-5)"]
     end
@@ -164,8 +167,12 @@ Rather than sending a monolithic `Question -> LLM -> Answer` prompt:
 | Admin (`adm_`) | `GET` | `/api/assistant` | Get shareable URL, `<iframe>` embed, and `<script>` widget code |
 | Admin (`adm_`) | `POST` | `/api/assistant/regenerate` | Revoke previous token and issue a new `ast_...` token |
 | Admin (`adm_`) | `GET` | `/api/usage` | Usage metrics and recent query audit log |
+| Public | `GET` | `/api/health` | Dependency readiness (`sqlalchemy`, `qdrant`), active providers, and limits |
 | Public (`ast_`) | `GET` | `/api/assistant/public/{token}` | Fetch public assistant title & welcome message |
-| Public (`ast_`) | `POST` | `/api/ask` | Submit visitor `{ token, question }` to the AI pipeline |
+| Public (`ast_`) | `POST` | `/api/ask` | Submit visitor `{ token, question, history? }` to the AI pipeline |
+
+### Hosted System 1 Option (`laya_space/`)
+To run Laya (`convaiinnovations/laya-typed-decisions`) in the cloud on Hugging Face's free **Gradio + ZeroGPU** tier, upload `laya_space/README.md`, `laya_space/requirements.txt`, and `laya_space/app.py` to a HF Space and point `LAYA_API_URL=https://<your-space>.hf.space/v1/decide` in `backend/.env` (see [laya_space/README.md](laya_space/README.md)).
 
 ---
 

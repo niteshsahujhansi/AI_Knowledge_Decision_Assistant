@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { apiFetch, HealthInfo, Organization, setSessionToken } from "@/lib/api";
+import { apiFetch, clearLegacySessionToken, HealthInfo, Organization } from "@/lib/api";
 import { AuthView } from "@/components/AuthView";
 import { DashboardView } from "@/components/DashboardView";
 
@@ -29,7 +29,7 @@ export default function HomePage() {
     apiFetch<{ organization: Organization }>("/api/auth/me")
       .then((res) => setOrg(res.organization))
       .catch(() => {
-        setSessionToken("");
+        clearLegacySessionToken();
         setOrg(null);
       })
       .finally(() => setCheckingAuth(false));
@@ -41,7 +41,7 @@ export default function HomePage() {
     } catch {
       // Ignore logout network error
     }
-    setSessionToken("");
+    clearLegacySessionToken();
     setOrg(null);
     announce("Signed out.");
   }

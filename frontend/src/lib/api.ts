@@ -100,6 +100,7 @@ export interface AskResponse {
       evidence_support_score: number;
       conditions_evaluated: number;
       conditions_passed: number;
+      uncertain_conditions?: number;
       all_conditions_met: boolean | null;
       verdict: string | null;
       overall_confidence: number;
@@ -112,31 +113,33 @@ export interface AskResponse {
 
 export interface HealthInfo {
   status: string;
+  allow_local_fallback: boolean;
   llm_provider: string;
   system1_provider: string;
   vector_db: string;
   orm: string;
+  dependencies: {
+    sqlalchemy: string;
+    qdrant: string;
+  };
+  limits: {
+    max_docs_per_org: number;
+    max_pages_per_pdf: number;
+    max_pdf_size_mb: number;
+  };
 }
 
-const STORAGE_KEY = "akda_org_session";
+const LEGACY_STORAGE_KEY = "akda_org_session";
 
-export function getSessionToken(): string {
-  if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(STORAGE_KEY) || "";
-}
-
-export function setSessionToken(token: string): void {
-  if (typeof window === "undefined") return;
-  if (token) window.localStorage.setItem(STORAGE_KEY, token);
-  else window.localStorage.removeItem(STORAGE_KEY);
+export function clearLegacySessionToken(): void {
+  // Browser auth relies on the HttpOnly org_session cookie; purge any legacy localStorage token.
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+  }
 }
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
-  const token = getSessionToken();
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
 
   const resp = await fetch(url, {
     ...options,

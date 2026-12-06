@@ -7,7 +7,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
   const targetUrl = `${BACKEND_URL}/api/${path.join("/")}${request.nextUrl.search}`;
 
   const headers = new Headers();
-  const forwardHeaders = ["authorization", "content-type", "cookie", "accept"];
+  const forwardHeaders = ["authorization", "content-type", "cookie", "accept", "x-request-id"];
   for (const key of forwardHeaders) {
     const val = request.headers.get(key);
     if (val) headers.set(key, val);
@@ -23,12 +23,31 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
     init.body = await request.arrayBuffer();
   }
 
-  const backendResp = await fetch(targetUrl, init);
+  let backendResp: Response;
+  try {
+    backendResp = await fetch(targetUrl, init);
+  } catch (err) {
+    console.error(`[api-proxy] Upstream error for ${request.method} ${targetUrl}:`, err);
+    return NextResponse.json(
+      { detail: "Backend API is unreachable. Ensure FastAPI is running on :8000." },
+      { status: 502 }
+    );
+  }
+
   const respHeaders = new Headers();
-  const contentType = backendResp.headers.get("content-type");
-  if (contentType) respHeaders.set("content-type", contentType);
-  const setCookie = backendResp.headers.get("set-cookie");
-  if (setCookie) respHeaders.set("set-cookie", setCookie);
+  for (const hdr of ["content-type", "x-request-id", "x-process-time-ms"]) {
+    const val = backendResp.headers.get(hdr);
+    if (val) respHeaders.set(hdr, val);
+  }
+  const getSetCookie = (backendResp.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  if (typeof getSetCookie === "function") {
+    for (const cookie of getSetCookie.call(backendResp.headers)) {
+      respHeaders.append("set-cookie", cookie);
+    }
+  } else {
+    const setCookie = backendResp.headers.get("set-cookie");
+    if (setCookie) respHeaders.set("set-cookie", setCookie);
+  }
 
   const body = await backendResp.arrayBuffer();
   return new NextResponse(body, {

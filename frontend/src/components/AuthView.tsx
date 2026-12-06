@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useState } from "react";
-import { apiFetch, Organization, setSessionToken } from "@/lib/api";
+import { apiFetch, clearLegacySessionToken, Organization } from "@/lib/api";
 
 interface AuthViewProps {
   onAuthenticated: (org: Organization) => void;
@@ -37,7 +37,7 @@ export function AuthView({ onAuthenticated, onAnnounce }: AuthViewProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: loginEmail.trim(), password: loginPassword }),
       });
-      setSessionToken(res.access_token);
+      clearLegacySessionToken();
       onAuthenticated(res.organization);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Sign-in failed.";
@@ -67,7 +67,7 @@ export function AuthView({ onAuthenticated, onAnnounce }: AuthViewProps) {
           password: regPassword,
         }),
       });
-      setSessionToken(res.access_token);
+      clearLegacySessionToken();
       onAuthenticated(res.organization);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Registration failed.";

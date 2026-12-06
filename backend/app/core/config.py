@@ -32,23 +32,29 @@ class Settings(BaseSettings):
     qdrant_path: str = str(REPO_ROOT / "data" / "qdrant")
     qdrant_collection: str = "org_knowledge_chunks"
 
+    # Local Fallback Switch (set false in strict cloud/production mode)
+    allow_local_fallback: bool = True
+
     # LLM (System 2) settings
     llm_provider: str = "auto"  # auto | openai | gemini | openai_compatible | local_fallback
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_embedding_model: str = "text-embedding-3-small"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_embedding_model: str = "gemini-embedding-001"
     openai_compat_base_url: str = ""
     openai_compat_api_key: str = ""
     openai_compat_model: str = "llama-3.1-8b-instant"
 
     # System 1 Decision Model settings
-    system1_provider: str = "auto"  # auto | typesafe_jev | laya | local_system1
+    system1_provider: str = "auto"  # auto | typesafe_jev | laya_cloud | laya | local_system1
     typesafe_api_key: str = ""
     typesafe_api_url: str = "https://api.typesafe.ai/v1/decide"
+    laya_api_url: str = ""  # Optional hosted Laya HTTP endpoint (e.g. your free HF Docker Space URL)
+    laya_api_key: str = ""
     enable_laya_local: bool = False
-    laya_model_name: str = "convaiinnovations/laya"
+    laya_model_name: str = "convaiinnovations/laya-typed-decisions"
 
     # Mandatory Knowledge Base limits
     max_docs_per_org: int = 10
@@ -61,8 +67,10 @@ class Settings(BaseSettings):
     top_k_chunks: int = 6
     grounding_min_relevance: float = 0.24
 
-    # Demo seeding
+    # Demo seeding & logging
     auto_seed_demo: bool = True
+    log_level: str = "INFO"
+    log_format: str = "text"  # text | json
 
     @property
     def max_pdf_size_bytes(self) -> int:
@@ -70,6 +78,8 @@ class Settings(BaseSettings):
 
     def resolved_llm_provider(self) -> str:
         pref = (self.llm_provider or "auto").lower().strip()
+        if pref == "local_fallback":
+            return "local_fallback" if self.allow_local_fallback else "unconfigured"
         if pref != "auto":
             return pref
         if self.openai_api_key.strip():
@@ -78,17 +88,21 @@ class Settings(BaseSettings):
             return "gemini"
         if self.openai_compat_base_url.strip():
             return "openai_compatible"
-        return "local_fallback"
+        return "local_fallback" if self.allow_local_fallback else "unconfigured"
 
     def resolved_system1_provider(self) -> str:
         pref = (self.system1_provider or "auto").lower().strip()
+        if pref == "local_system1":
+            return "local_system1" if self.allow_local_fallback else "unconfigured"
         if pref != "auto":
             return pref
         if self.typesafe_api_key.strip():
             return "typesafe_jev"
+        if self.laya_api_url.strip():
+            return "laya_cloud"
         if self.enable_laya_local:
             return "laya"
-        return "local_system1"
+        return "local_system1" if self.allow_local_fallback else "unconfigured"
 
 
 settings = Settings()

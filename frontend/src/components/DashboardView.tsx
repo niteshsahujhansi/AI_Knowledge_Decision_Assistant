@@ -127,7 +127,7 @@ export function DashboardView({ org, onAnnounce }: DashboardViewProps) {
     } catch (err) {
       setAlert({ kind: "error", text: err instanceof Error ? err.message : "Token regeneration failed." });
     }
-  }, [loadAll, onAnnounce]);
+  }, [onAnnounce]);
 
   async function handleReplaceSubmit(e: FormEvent) {
     e.preventDefault();

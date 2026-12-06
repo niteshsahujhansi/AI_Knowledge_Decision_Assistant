@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import textwrap
 from pathlib import Path
 from typing import Any, Dict, List
@@ -22,6 +23,7 @@ from app.services.retrieval import build_sparse_vector, compute_embeddings_sync
 
 SAMPLE_DIR = REPO_ROOT / "sample_data"
 PDF_OUTPUT_DIR = SAMPLE_DIR / "pdfs"
+logger = logging.getLogger("akda.seed")
 
 
 def _write_multipage_pdf(path: Path, title: str, org_label: str, pages: List[List[tuple[str, str]]]) -> None:
@@ -361,6 +363,7 @@ def seed_demo_data() -> Dict[str, Any]:
     with db_session() as db:
         count = db.execute(select(func.count(Organization.id))).scalar_one()
         if count > 0:
+            logger.info("Skipping demo seeding: %s organization(s) already exist.", count)
             return {"seeded": False, "reason": "Database already contains organizations."}
 
         orgs_to_seed = [
@@ -426,4 +429,5 @@ def seed_demo_data() -> Dict[str, Any]:
 
             seeded_info.append({"org_id": org.id, "name": name, "email": email, "documents": doc_count})
 
+    logger.info("Seeded %s demo organizations cleanly.", len(seeded_info))
     return {"seeded": True, "organizations": seeded_info}

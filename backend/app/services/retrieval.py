@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence, Tuple
 
 import httpx
 import numpy as np
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -19,6 +22,7 @@ from app.db.qdrant_store import hybrid_search_org
 
 
 LOCAL_EMBED_DIM = 384
+logger = logging.getLogger("akda.retrieval")
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
     "he", "in", "is", "it", "its", "of", "on", "or", "that", "the", "to", "was",
@@ -109,8 +113,10 @@ async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
     if not texts:
         return []
     provider = settings.resolved_llm_provider()
-    if provider == "openai" and settings.openai_api_key.strip():
+    if provider == "openai":
         try:
+            if not settings.openai_api_key.strip():
+                raise RuntimeError("OPENAI_API_KEY is missing.")
             async with httpx.AsyncClient(timeout=20.0) as client:
                 resp = await client.post(
                     "https://api.openai.com/v1/embeddings",
@@ -123,12 +129,61 @@ async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
                         "input": list(texts),
                     },
                 )
-                if resp.status_code == 200:
+                resp.raise_for_status()
+                data = resp.json()
+                items = sorted(data["data"], key=lambda x: x["index"])
+                vecs = [item["embedding"] for item in items]
+                logger.info("Computed OpenAI embeddings count=%s dim=%s", len(vecs), len(vecs[0]) if vecs else 0)
+                return vecs
+        except Exception as exc:
+            logger.warning("OpenAI embeddings error (allow_local_fallback=%s): %s", settings.allow_local_fallback, exc)
+            if not settings.allow_local_fallback:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"OpenAI embeddings failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+                )
+    elif provider == "gemini":
+        try:
+            if not settings.gemini_api_key.strip():
+                raise RuntimeError("GEMINI_API_KEY is missing.")
+            model_name = settings.gemini_embedding_model.strip() or "gemini-embedding-001"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:batchEmbedContents"
+            all_vectors: List[List[float]] = []
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                for i in range(0, len(texts), 80):
+                    batch = texts[i : i + 80]
+                    requests_payload = [
+                        {
+                            "model": f"models/{model_name}",
+                            "content": {"parts": [{"text": t}]},
+                        }
+                        for t in batch
+                    ]
+                    resp = await client.post(
+                        url,
+                        headers={
+                            "x-goog-api-key": settings.gemini_api_key.strip(),
+                            "Content-Type": "application/json",
+                        },
+                        json={"requests": requests_payload},
+                    )
+                    resp.raise_for_status()
                     data = resp.json()
-                    items = sorted(data["data"], key=lambda x: x["index"])
-                    return [item["embedding"] for item in items]
-        except Exception:
-            pass
+                    all_vectors.extend(item["values"] for item in data["embeddings"])
+            logger.info("Computed Gemini embeddings count=%s dim=%s", len(all_vectors), len(all_vectors[0]) if all_vectors else 0)
+            return all_vectors
+        except Exception as exc:
+            logger.warning("Gemini embeddings error (allow_local_fallback=%s): %s", settings.allow_local_fallback, exc)
+            if not settings.allow_local_fallback:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Gemini embeddings failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
+                )
+    elif provider == "unconfigured" and not settings.allow_local_fallback:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No external embedding/LLM provider is configured and ALLOW_LOCAL_FALLBACK=false.",
+        )
     return [_local_dense_embedding(t) for t in texts]
 
 
@@ -200,25 +255,62 @@ async def retrieve_org_chunks(
     2. Run Qdrant Hybrid Search (dense + sparse IDF prefetch fused via RRF) filtered by `org_id`.
     3. Compute calibrated dense + lexical grounding scores ONLY over the top-k returned candidates.
     """
+    t_total = time.perf_counter()
     limit = top_k or settings.top_k_chunks
+
+    # Phase 1: Discover active vector dimension(s) for this tenant from SQLAlchemy
+    t_p1 = time.perf_counter()
     doc_dims = db.execute(
         select(Document.vector_dim).where(Document.org_id == org_id).distinct()
     ).scalars().all()
-    if not doc_dims:
+    distinct_dims = sorted(set(doc_dims))
+    if not distinct_dims:
+        logger.info(
+            "[Retrieval Phase 1/4: Index Lookup] org=%s dims=[] (no indexed documents) latency_ms=%.1f",
+            org_id,
+            (time.perf_counter() - t_p1) * 1000,
+        )
         return []
+    logger.info(
+        "[Retrieval Phase 1/4: Index Lookup] org=%s dims=%s top_k=%s latency_ms=%.1f",
+        org_id,
+        distinct_dims,
+        limit,
+        (time.perf_counter() - t_p1) * 1000,
+    )
 
+    # Phase 2 & 3: Build sparse + dense query vectors and run Qdrant hybrid RRF per dim
+    t_sparse = time.perf_counter()
     sparse_idx, sparse_val = build_sparse_vector(query)
+    logger.info(
+        "[Retrieval Phase 2/4: Query Vectorization] org=%s query_chars=%s sparse_terms=%s latency_ms=%.1f",
+        org_id,
+        len(query),
+        len(sparse_idx),
+        (time.perf_counter() - t_sparse) * 1000,
+    )
+
     seen_ids: set[str] = set()
     candidates: List[Dict[str, Any]] = []
     query_vecs_by_dim: Dict[int, List[float]] = {}
 
-    for dim in set(doc_dims):
+    for dim in distinct_dims:
+        t_emb = time.perf_counter()
         if dim == LOCAL_EMBED_DIM:
+            emb_mode = "local_hash"
             q_vec = _local_dense_embedding(query, dim=LOCAL_EMBED_DIM)
         else:
+            emb_mode = settings.resolved_llm_provider()
             q_vecs = await compute_embeddings([query])
             q_vec = q_vecs[0] if len(q_vecs[0]) == dim else _local_dense_embedding(query, dim=dim)
         query_vecs_by_dim[dim] = q_vec
+        logger.info(
+            "[Retrieval Phase 2/4: Dense Query Embedding] org=%s mode=%s dim=%s latency_ms=%.1f",
+            org_id,
+            emb_mode,
+            len(q_vec),
+            (time.perf_counter() - t_emb) * 1000,
+        )
 
         hits = hybrid_search_org(
             org_id=org_id,
@@ -234,8 +326,15 @@ async def retrieve_org_chunks(
                 candidates.append(h)
 
     if not candidates:
+        logger.info(
+            "[Retrieval Phase 4/4: Rerank & Score] org=%s candidates=0 returned=0 total_latency_ms=%.1f",
+            org_id,
+            (time.perf_counter() - t_total) * 1000,
+        )
         return []
 
+    # Phase 4: Calibrated lexical + dense reranking over Qdrant candidates
+    t_p4 = time.perf_counter()
     contents = [c["content"] for c in candidates]
     tfidf_scores = _tfidf_cosine_top_k(query, contents)
     q_tokens = set(tokenize(query))
@@ -264,4 +363,30 @@ async def retrieve_org_chunks(
         )
 
     results.sort(key=lambda c: c.combined_score, reverse=True)
-    return results[:limit]
+    top_results = results[:limit]
+    top_hit_desc = (
+        f"{top_results[0].citation} (combined={top_results[0].combined_score:.4f}, "
+        f"kw={top_results[0].keyword_score:.4f}, vec={top_results[0].vector_score:.4f})"
+        if top_results
+        else "none"
+    )
+    logger.info(
+        "[Retrieval Phase 4/4: Rerank & Score] org=%s candidates=%s returned=%s top_hit=%s rerank_ms=%.1f total_ms=%.1f",
+        org_id,
+        len(candidates),
+        len(top_results),
+        top_hit_desc,
+        (time.perf_counter() - t_p4) * 1000,
+        (time.perf_counter() - t_total) * 1000,
+    )
+    if logger.isEnabledFor(logging.DEBUG):
+        for rank, ch in enumerate(top_results, start=1):
+            logger.debug(
+                "[Retrieval Rank #%s] %s combined=%.4f kw=%.4f vec=%.4f",
+                rank,
+                ch.citation,
+                ch.combined_score,
+                ch.keyword_score,
+                ch.vector_score,
+            )
+    return top_results

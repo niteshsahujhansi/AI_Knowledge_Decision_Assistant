@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -9,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_org
+from app.core.config import settings
 from app.core.security import (
     create_session_token,
     generate_assistant_token,
@@ -21,14 +23,17 @@ from app.schemas.auth import LoginRequest, RegisterRequest
 
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+logger = logging.getLogger("akda.auth")
 
 
 def _set_session_cookie(response: Response, token: str) -> None:
+    is_https = settings.app_base_url.strip().lower().startswith("https://")
     response.set_cookie(
         key="org_session",
         value=token,
         httponly=True,
         samesite="lax",
+        secure=is_https,
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
@@ -50,6 +55,7 @@ def register_org(
 
     existing = db.execute(select(Organization).where(Organization.email == email)).scalar_one_or_none()
     if existing is not None:
+        logger.warning("Registration conflict: duplicate email domain=%s", email.split("@")[-1])
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An organization account with this email already exists.",
@@ -63,6 +69,7 @@ def register_org(
     db.add(Assistant(org_id=org.id, token=assistant_token, is_active=True))
     db.commit()
     db.refresh(org)
+    logger.info("Registered organization org_id=%s name=%r", org.id, org.name)
 
     session_token = create_session_token(org_id=org.id, email=org.email, org_name=org.name)
     _set_session_cookie(response, session_token)
@@ -88,10 +95,13 @@ def login_org(
     org = db.execute(select(Organization).where(Organization.email == email)).scalar_one_or_none()
 
     if org is None or not verify_password(payload.password, org.password_hash):
+        logger.warning("Failed login attempt domain=%s", email.split("@")[-1] if "@" in email else "unknown")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
         )
+
+    logger.info("Organization logged in org_id=%s", org.id)
 
     session_token = create_session_token(org_id=org.id, email=org.email, org_name=org.name)
     _set_session_cookie(response, session_token)
