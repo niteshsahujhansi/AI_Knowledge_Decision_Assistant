@@ -56,12 +56,9 @@ def _combine_decisions(
 ) -> Dict[str, Any]:
     max_retrieval = chunks[0].combined_score if chunks else 0.0
     score_tasks = [r for r in system1_results if r["decision_type"] == "score" and r["role"] == "evidence_support"]
-    if not settings.enable_decision_model:
-        evidence_score = 0.0
-        grounded = bool(chunks) and (max_retrieval >= settings.grounding_min_relevance)
-    else:
-        evidence_score = float(score_tasks[0]["value"]) if score_tasks else 1.0
-        grounded = bool(chunks) and (max_retrieval >= settings.grounding_min_relevance) and (evidence_score >= 1.7)
+    evidence_score = float(score_tasks[0]["value"]) if score_tasks else 1.0
+
+    grounded = bool(chunks) and (max_retrieval >= settings.grounding_min_relevance) and (evidence_score >= 1.7)
     if question_type == "out_of_scope":
         grounded = False
 
@@ -108,7 +105,6 @@ def _combine_decisions(
 
     return {
         "grounded": grounded,
-        "decision_model_enabled": settings.enable_decision_model,
         "max_retrieval_score": round(max_retrieval, 4),
         "evidence_support_score": evidence_score,
         "conditions_evaluated": len(bool_tasks),
@@ -280,11 +276,7 @@ async def process_visitor_question(
             "sub_queries": query_plan.sub_queries,
             "llm_understanding_provider": analysis.provider_used,
             "llm_answer_provider": answer_provider,
-            "system1_engine": (
-                "disabled"
-                if not settings.enable_decision_model
-                else (system1_results[0]["engine"] if system1_results else "none")
-            ),
+            "system1_engine": system1_results[0]["engine"] if system1_results else "none",
             "question_type": analysis.question_type,
             "intent_summary": analysis.intent_summary,
             "extracted_facts": analysis.extracted_facts,

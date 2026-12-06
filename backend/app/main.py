@@ -33,10 +33,9 @@ logger = logging.getLogger("akda.api")
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info(
-        "Starting AI Knowledge & Decision Assistant (llm=%s, system1=%s, allow_local_fallback=%s, qdrant=%s)",
+        "Starting AI Knowledge & Decision Assistant (llm=%s, system1=%s, qdrant=%s)",
         settings.resolved_llm_provider(),
         settings.resolved_system1_provider(),
-        settings.allow_local_fallback,
         "remote" if settings.qdrant_url.strip() else "embedded",
     )
     init_db()

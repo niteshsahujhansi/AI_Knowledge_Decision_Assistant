@@ -212,13 +212,12 @@ def test_compound_multi_question_splitting(client):
     assert {1, 2}.issubset(pages)
 
 
-def test_allow_local_fallback_false_disables_local_modes(client, monkeypatch):
+def test_explicit_providers_enforce_strict_routing_without_silent_fallback(client, monkeypatch):
     from app.core.config import settings
 
     _, h_ast, _, _ = _get_seeded_tokens(client)
 
-    # 1. With allow_local_fallback=False and no API keys in auto mode -> 503
-    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    # 1. Auto mode with no external keys resolves cleanly to local_fallback + local_system1
     monkeypatch.setattr(settings, "llm_provider", "auto")
     monkeypatch.setattr(settings, "system1_provider", "auto")
     monkeypatch.setattr(settings, "openai_api_key", "")
@@ -230,18 +229,20 @@ def test_allow_local_fallback_false_disables_local_modes(client, monkeypatch):
     monkeypatch.setattr(settings, "enable_laya_local", False)
 
     health = client.get("/api/health").json()
-    assert health["allow_local_fallback"] is False
-    assert health["llm_provider"] == "unconfigured"
-    assert health["system1_provider"] == "unconfigured"
+    assert "allow_local_fallback" not in health
+    assert health["llm_provider"] == "local_fallback"
+    assert health["system1_provider"] == "local_system1"
 
+    # 2. Explicit LLM_PROVIDER=gemini without GEMINI_API_KEY -> 503 (never silently falls back)
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
     resp_unconf = client.post(
         "/api/ask",
         json={"token": h_ast, "question": "What are the quiet hours?"},
     )
     assert resp_unconf.status_code == 503
-    assert "ALLOW_LOCAL_FALLBACK=false" in resp_unconf.json()["detail"]
+    assert "GEMINI_API_KEY" in resp_unconf.json()["detail"]
 
-    # 2. With allow_local_fallback=False and a failing external LLM call -> 502 (no silent fallback)
+    # 3. Explicit external LLM failure -> 502 (no silent fallback)
     monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "openai_api_key", "sk-invalid-test-key")
 
@@ -254,14 +255,12 @@ def test_allow_local_fallback_false_disables_local_modes(client, monkeypatch):
         json={"token": h_ast, "question": "What are the quiet hours?"},
     )
     assert resp_llm_fail.status_code == 502
-    assert "local fallback is disabled" in resp_llm_fail.json()["detail"]
+    assert "failed during question decomposition" in resp_llm_fail.json()["detail"]
 
-    # 3. With allow_local_fallback=False, valid/mocked LLM, and failing System 1 -> 502
-    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    # 4. Explicit LLM_PROVIDER=gemini + explicit SYSTEM1_PROVIDER=local_system1 work independently
     monkeypatch.setattr(settings, "llm_provider", "gemini")
     monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
-    monkeypatch.setattr(settings, "system1_provider", "typesafe_jev")
-    monkeypatch.setattr(settings, "typesafe_api_key", "fake-typesafe-key")
+    monkeypatch.setattr(settings, "system1_provider", "local_system1")
 
     async def ok_gemini_json(*args, **kwargs):
         return {
@@ -280,10 +279,26 @@ def test_allow_local_fallback_false_disables_local_modes(client, monkeypatch):
             ],
         }
 
+    async def ok_gemini_text(*args, **kwargs):
+        return "Quiet hours run Sunday-Thursday 10 PM to 7 AM (Campus_Housing_Policy.pdf — Page 1)."
+
+    monkeypatch.setattr("app.services.llm_provider._call_gemini_json", ok_gemini_json)
+    monkeypatch.setattr("app.services.llm_provider._call_gemini_text", ok_gemini_text)
+    resp_mix = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What are the quiet hours?"},
+    )
+    assert resp_mix.status_code == 200
+    assert resp_mix.json()["pipeline_trace"]["llm_understanding_provider"] == "gemini"
+    assert resp_mix.json()["pipeline_trace"]["system1_engine"] == "local_system1"
+
+    # 5. Explicit SYSTEM1_PROVIDER=typesafe_jev failure -> 502 (no silent fallback)
+    monkeypatch.setattr(settings, "system1_provider", "typesafe_jev")
+    monkeypatch.setattr(settings, "typesafe_api_key", "fake-typesafe-key")
+
     async def failing_jev(*args, **kwargs):
         raise RuntimeError("Simulated TypeSafe Jev outage")
 
-    monkeypatch.setattr("app.services.llm_provider._call_gemini_json", ok_gemini_json)
     monkeypatch.setattr("app.services.system1_engine._call_typesafe_jev", failing_jev)
 
     resp_s1_fail = client.post(
@@ -311,7 +326,6 @@ def test_laya_cloud_provider_path(client, monkeypatch):
     _, h_ast, _, _ = _get_seeded_tokens(client)
 
     monkeypatch.setattr(settings, "llm_provider", "local_fallback")
-    monkeypatch.setattr(settings, "allow_local_fallback", True)
     monkeypatch.setattr(settings, "system1_provider", "laya_cloud")
     monkeypatch.setattr(settings, "laya_api_url", "https://example.hf.space/v1/decide")
 
@@ -374,8 +388,7 @@ def test_laya_low_confidence_disqualifier_and_gemini_embeddings_strict(client, m
     )
     assert parsed_uncertain["confidence"] == 0.54
 
-    # 2. Verify Gemini embeddings fail loudly with 502 when allow_local_fallback=False
-    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    # 2. Verify Gemini embeddings fail loudly with 502 when LLM_PROVIDER=gemini fails
     monkeypatch.setattr(settings, "llm_provider", "gemini")
     monkeypatch.setattr(settings, "gemini_api_key", "fake-key")
 
@@ -449,62 +462,3 @@ def test_request_id_header_and_structured_logging(client, caplog):
         "[Retrieval Phase 0: Merge & Deduplicate]",
     ):
         assert expected_phase in messages, f"Missing retrieval phase log: {expected_phase}"
-
-
-def test_enable_decision_model_false_skips_system1(client, monkeypatch):
-    from app.core.config import settings
-
-    _, h_ast, _, _ = _get_seeded_tokens(client)
-
-    monkeypatch.setattr(settings, "enable_decision_model", False)
-    monkeypatch.setattr(settings, "allow_local_fallback", False)
-    monkeypatch.setattr(settings, "llm_provider", "gemini")
-    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
-    monkeypatch.setattr(settings, "system1_provider", "laya_cloud")
-    monkeypatch.setattr(settings, "laya_api_url", "")
-
-    async def ok_gemini_json(*args, **kwargs):
-        return {
-            "question_type": "direct_info",
-            "intent_summary": "Check quiet hours",
-            "extracted_facts": {},
-            "requires_structured_decisions": False,
-            "decision_tasks": [
-                {
-                    "id": "d1",
-                    "decision_type": "score",
-                    "role": "evidence_support",
-                    "prompt": "How strong is the evidence?",
-                    "scale": [1, 5],
-                }
-            ],
-        }
-
-    async def ok_gemini_text(*args, **kwargs):
-        return "Quiet hours run Sunday-Thursday 10:00 PM to 7:00 AM (Campus_Housing_Policy.pdf — Page 1)."
-
-    monkeypatch.setattr("app.services.llm_provider._call_gemini_json", ok_gemini_json)
-    monkeypatch.setattr("app.services.llm_provider._call_gemini_text", ok_gemini_text)
-
-    health = client.get("/api/health").json()
-    assert health["decision_model_enabled"] is False
-    assert health["system1_provider"] == "disabled"
-
-    resp = client.post(
-        "/api/ask",
-        json={"token": h_ast, "question": "What are the quiet hours in Horizon residence halls?"},
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["grounded"] is True
-    assert data["pipeline_trace"]["system1_engine"] == "disabled"
-    assert data["pipeline_trace"]["parallel_decisions"] == []
-    assert data["pipeline_trace"]["combined_result"]["decision_model_enabled"] is False
-
-    # Out-of-scope still fails grounding even when decision model is disabled
-    oos = client.post(
-        "/api/ask",
-        json={"token": h_ast, "question": "What is the campus parking permit fee for electric motorcycles?"},
-    )
-    assert oos.status_code == 200
-    assert oos.json()["grounded"] is False

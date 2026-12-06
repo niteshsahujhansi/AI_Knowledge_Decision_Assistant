@@ -32,10 +32,6 @@ class Settings(BaseSettings):
     qdrant_path: str = str(REPO_ROOT / "data" / "qdrant")
     qdrant_collection: str = "org_knowledge_chunks"
 
-    # Local Fallback & Decision Model Switches
-    allow_local_fallback: bool = True
-    enable_decision_model: bool = True
-
     # LLM (System 2) settings
     llm_provider: str = "auto"  # auto | openai | gemini | openai_compatible | local_fallback
     openai_api_key: str = ""
@@ -79,8 +75,6 @@ class Settings(BaseSettings):
 
     def resolved_llm_provider(self) -> str:
         pref = (self.llm_provider or "auto").lower().strip()
-        if pref == "local_fallback":
-            return "local_fallback" if self.allow_local_fallback else "unconfigured"
         if pref != "auto":
             return pref
         if self.openai_api_key.strip():
@@ -89,14 +83,10 @@ class Settings(BaseSettings):
             return "gemini"
         if self.openai_compat_base_url.strip():
             return "openai_compatible"
-        return "local_fallback" if self.allow_local_fallback else "unconfigured"
+        return "local_fallback"
 
     def resolved_system1_provider(self) -> str:
-        if not self.enable_decision_model:
-            return "disabled"
         pref = (self.system1_provider or "auto").lower().strip()
-        if pref == "local_system1":
-            return "local_system1" if self.allow_local_fallback else "unconfigured"
         if pref != "auto":
             return pref
         if self.typesafe_api_key.strip():
@@ -105,7 +95,7 @@ class Settings(BaseSettings):
             return "laya_cloud"
         if self.enable_laya_local:
             return "laya"
-        return "local_system1" if self.allow_local_fallback else "unconfigured"
+        return "local_system1"
 
 
 settings = Settings()

@@ -32,8 +32,6 @@ def health_check(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
     return {
         "status": "ok" if (db_ok and qdrant_ok) else "degraded",
-        "allow_local_fallback": settings.allow_local_fallback,
-        "decision_model_enabled": settings.enable_decision_model,
         "llm_provider": settings.resolved_llm_provider(),
         "system1_provider": settings.resolved_system1_provider(),
         "vector_db": "qdrant_hybrid_rrf",

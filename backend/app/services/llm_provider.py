@@ -429,14 +429,25 @@ def _local_contextualize_and_split(question: str, history: List[Dict[str, str]])
 
 def _resolve_llm_or_raise() -> str:
     provider = settings.resolved_llm_provider()
-    if provider == "unconfigured":
+    if provider == "openai" and not settings.openai_api_key.strip():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "No LLM API key is configured and ALLOW_LOCAL_FALLBACK=false. "
-                "Configure OPENAI_API_KEY, GEMINI_API_KEY, or OPENAI_COMPAT_BASE_URL, "
-                "or set ALLOW_LOCAL_FALLBACK=true."
-            ),
+            detail="LLM_PROVIDER=openai requires OPENAI_API_KEY (or set LLM_PROVIDER=local_fallback).",
+        )
+    if provider == "gemini" and not settings.gemini_api_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LLM_PROVIDER=gemini requires GEMINI_API_KEY (or set LLM_PROVIDER=local_fallback).",
+        )
+    if provider == "openai_compatible" and not settings.openai_compat_base_url.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LLM_PROVIDER=openai_compatible requires OPENAI_COMPAT_BASE_URL (or set LLM_PROVIDER=local_fallback).",
+        )
+    if provider not in {"openai", "gemini", "openai_compatible", "local_fallback"}:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Unsupported LLM_PROVIDER='{provider}'. Expected auto, openai, gemini, openai_compatible, or local_fallback.",
         )
     return provider
 
@@ -475,14 +486,14 @@ async def contextualize_and_split_query(question: str, history: List[Dict[str, s
             merged_facts=merged_facts,
             is_follow_up=is_fu,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.warning("Contextualize call failed provider=%s allow_local_fallback=%s: %s", provider, settings.allow_local_fallback, exc)
-        if not settings.allow_local_fallback:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"LLM provider '{provider}' failed during query contextualization and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-            )
-        return local_plan
+        logger.warning("Contextualize call failed provider=%s: %s", provider, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LLM provider '{provider}' failed during query contextualization: {exc}",
+        )
 
 
 def _local_decompose(
@@ -732,9 +743,7 @@ async def understand_and_decompose(
                 )
             )
         if not tasks:
-            if not settings.allow_local_fallback:
-                raise RuntimeError(f"LLM provider '{provider}' returned no structured decision tasks.")
-            return _local_decompose(question, chunks, override_facts=override_facts)
+            raise RuntimeError(f"LLM provider '{provider}' returned no structured decision tasks.")
 
         merged = dict(override_facts or {})
         merged.update(dict(data.get("extracted_facts") or _extract_facts_locally(question)))
@@ -754,16 +763,14 @@ async def understand_and_decompose(
             decision_tasks=tasks,
             provider_used=provider,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.warning("LLM Stage 1 failed provider=%s allow_local_fallback=%s: %s", provider, settings.allow_local_fallback, exc)
-        if not settings.allow_local_fallback:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"LLM provider '{provider}' failed during question decomposition and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-            )
-        fallback = _local_decompose(question, chunks, override_facts=override_facts)
-        fallback.provider_used = f"{provider}->local_fallback"
-        return fallback
+        logger.warning("LLM Stage 1 failed provider=%s: %s", provider, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LLM provider '{provider}' failed during question decomposition: {exc}",
+        )
 
 
 def _select_best_sentences(
@@ -899,17 +906,11 @@ async def generate_grounded_answer(
             raise RuntimeError(f"Unsupported LLM provider '{provider}'.")
         logger.debug("LLM Stage 2 synthesis provider=%s latency_ms=%.1f", provider, (time.perf_counter() - t0) * 1000)
         return text, provider
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.warning("LLM Stage 2 failed provider=%s allow_local_fallback=%s: %s", provider, settings.allow_local_fallback, exc)
-        if not settings.allow_local_fallback:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"LLM provider '{provider}' failed during answer generation and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-            )
-
-    return (
-        _local_generate_answer(
-            question, analysis, system1_results, combined_decision, chunks, sub_queries=sub_queries
-        ),
-        f"{provider}->local_fallback",
-    )
+        logger.warning("LLM Stage 2 failed provider=%s: %s", provider, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LLM provider '{provider}' failed during answer generation: {exc}",
+        )

@@ -114,9 +114,12 @@ async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
         return []
     provider = settings.resolved_llm_provider()
     if provider == "openai":
+        if not settings.openai_api_key.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="LLM_PROVIDER=openai requires OPENAI_API_KEY for embeddings.",
+            )
         try:
-            if not settings.openai_api_key.strip():
-                raise RuntimeError("OPENAI_API_KEY is missing.")
             async with httpx.AsyncClient(timeout=20.0) as client:
                 resp = await client.post(
                     "https://api.openai.com/v1/embeddings",
@@ -136,16 +139,18 @@ async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
                 logger.info("Computed OpenAI embeddings count=%s dim=%s", len(vecs), len(vecs[0]) if vecs else 0)
                 return vecs
         except Exception as exc:
-            logger.warning("OpenAI embeddings error (allow_local_fallback=%s): %s", settings.allow_local_fallback, exc)
-            if not settings.allow_local_fallback:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"OpenAI embeddings failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-                )
+            logger.warning("OpenAI embeddings error: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"OpenAI embeddings failed: {exc}",
+            )
     elif provider == "gemini":
+        if not settings.gemini_api_key.strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="LLM_PROVIDER=gemini requires GEMINI_API_KEY for embeddings.",
+            )
         try:
-            if not settings.gemini_api_key.strip():
-                raise RuntimeError("GEMINI_API_KEY is missing.")
             model_name = settings.gemini_embedding_model.strip() or "gemini-embedding-001"
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:batchEmbedContents"
             all_vectors: List[List[float]] = []
@@ -173,17 +178,11 @@ async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
             logger.info("Computed Gemini embeddings count=%s dim=%s", len(all_vectors), len(all_vectors[0]) if all_vectors else 0)
             return all_vectors
         except Exception as exc:
-            logger.warning("Gemini embeddings error (allow_local_fallback=%s): %s", settings.allow_local_fallback, exc)
-            if not settings.allow_local_fallback:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Gemini embeddings failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-                )
-    elif provider == "unconfigured" and not settings.allow_local_fallback:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="No external embedding/LLM provider is configured and ALLOW_LOCAL_FALLBACK=false.",
-        )
+            logger.warning("Gemini embeddings error: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Gemini embeddings failed: {exc}",
+            )
     return [_local_dense_embedding(t) for t in texts]
 
 

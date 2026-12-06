@@ -598,53 +598,55 @@ async def _call_laya_cloud(
     return results[0]
 
 
+def _resolve_system1_or_raise() -> str:
+    provider = settings.resolved_system1_provider()
+    if provider == "typesafe_jev" and not settings.typesafe_api_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SYSTEM1_PROVIDER=typesafe_jev requires TYPESAFE_API_KEY (or set SYSTEM1_PROVIDER=local_system1).",
+        )
+    if provider == "laya_cloud" and not settings.laya_api_url.strip():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SYSTEM1_PROVIDER=laya_cloud requires LAYA_API_URL (or set SYSTEM1_PROVIDER=local_system1).",
+        )
+    if provider not in {"typesafe_jev", "laya_cloud", "laya", "local_system1"}:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"Unsupported SYSTEM1_PROVIDER='{provider}'. "
+                "Expected auto, typesafe_jev, laya_cloud, laya, or local_system1."
+            ),
+        )
+    return provider
+
+
 async def _evaluate_single_task(
     task: DecisionTask,
     chunks: List[RetrievedChunk],
     extracted_facts: Dict[str, Any],
 ) -> Dict[str, Any]:
-    provider = settings.resolved_system1_provider()
-    if provider == "unconfigured":
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "No external System 1 decision model is configured and ALLOW_LOCAL_FALLBACK=false. "
-                "Configure TYPESAFE_API_KEY, LAYA_API_URL, enable local Laya (ENABLE_LAYA_LOCAL=true), "
-                "or set ALLOW_LOCAL_FALLBACK=true."
-            ),
-        )
+    provider = _resolve_system1_or_raise()
 
     if provider == "typesafe_jev":
         try:
-            if not settings.typesafe_api_key.strip():
-                raise RuntimeError("TYPESAFE_API_KEY is missing.")
             return await _call_typesafe_jev(task, chunks, extracted_facts)
         except Exception as exc:
-            logger.warning("TypeSafe Jev task=%s failed (allow_local_fallback=%s): %s", task.id, settings.allow_local_fallback, exc)
-            if not settings.allow_local_fallback:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"System 1 provider 'typesafe_jev' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-                )
-            res = _local_system1_evaluate(task, chunks, extracted_facts)
-            res["engine"] = "typesafe_jev->local_system1"
-            return res
+            logger.warning("TypeSafe Jev task=%s failed: %s", task.id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"System 1 provider 'typesafe_jev' failed: {exc}",
+            )
 
     if provider == "laya_cloud":
         try:
-            if not settings.laya_api_url.strip():
-                raise RuntimeError("LAYA_API_URL is missing.")
             return await _call_laya_cloud(task, chunks, extracted_facts)
         except Exception as exc:
-            logger.warning("Laya Cloud task=%s failed (allow_local_fallback=%s): %s", task.id, settings.allow_local_fallback, exc)
-            if not settings.allow_local_fallback:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"System 1 provider 'laya_cloud' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-                )
-            res = _local_system1_evaluate(task, chunks, extracted_facts)
-            res["engine"] = "laya_cloud->local_system1"
-            return res
+            logger.warning("Laya Cloud task=%s failed: %s", task.id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"System 1 provider 'laya_cloud' failed: {exc}",
+            )
 
     if provider == "laya":
         try:
@@ -657,21 +659,11 @@ async def _evaluate_single_task(
             )
             return _parse_laya_response(task, out.get("answers", out), engine="laya")
         except Exception as exc:
-            logger.warning("Local Laya task=%s failed (allow_local_fallback=%s): %s", task.id, settings.allow_local_fallback, exc)
-            if not settings.allow_local_fallback:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"System 1 provider 'laya' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-                )
-            res = _local_system1_evaluate(task, chunks, extracted_facts)
-            res["engine"] = "laya->local_system1"
-            return res
-
-    if provider != "local_system1":
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Unsupported System 1 provider '{provider}'.",
-        )
+            logger.warning("Local Laya task=%s failed: %s", task.id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"System 1 provider 'laya' failed: {exc}",
+            )
 
     return await asyncio.to_thread(_local_system1_evaluate, task, chunks, extracted_facts)
 
@@ -684,30 +676,18 @@ async def evaluate_decisions_parallel(
     if not tasks:
         return []
     t0 = time.perf_counter()
-    provider = settings.resolved_system1_provider()
-    if provider == "disabled":
-        logger.info("System 1 decision model disabled (ENABLE_DECISION_MODEL=false); skipped %s task(s).", len(tasks))
-        return []
+    provider = _resolve_system1_or_raise()
     if provider == "laya_cloud":
         try:
-            if not settings.laya_api_url.strip():
-                raise RuntimeError("LAYA_API_URL is missing.")
             results = await _call_laya_cloud_batch(tasks, chunks, extracted_facts)
             logger.debug("System 1 batch provider=laya_cloud tasks=%s latency_ms=%.1f", len(results), (time.perf_counter() - t0) * 1000)
             return results
         except Exception as exc:
-            logger.warning("Laya Cloud batch failed (allow_local_fallback=%s): %s", settings.allow_local_fallback, exc)
-            if not settings.allow_local_fallback:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"System 1 provider 'laya_cloud' failed and local fallback is disabled (ALLOW_LOCAL_FALLBACK=false): {exc}",
-                )
-            results = await asyncio.gather(
-                *[asyncio.to_thread(_local_system1_evaluate, t, chunks, extracted_facts) for t in tasks]
+            logger.warning("Laya Cloud batch failed: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"System 1 provider 'laya_cloud' failed: {exc}",
             )
-            for r in results:
-                r["engine"] = "laya_cloud->local_system1"
-            return list(results)
     results = list(await asyncio.gather(*[_evaluate_single_task(t, chunks, extracted_facts) for t in tasks]))
     logger.debug("System 1 parallel provider=%s tasks=%s latency_ms=%.1f", provider, len(results), (time.perf_counter() - t0) * 1000)
     return results
