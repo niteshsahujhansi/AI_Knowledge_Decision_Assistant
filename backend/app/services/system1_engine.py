@@ -466,25 +466,22 @@ def _format_laya_state(
 
 def _build_laya_question_spec(task: DecisionTask) -> Dict[str, Any]:
     if task.decision_type == "boolean":
-        # Avoid "true"/"false" keys colliding with boolean fact values; frame disqualifiers affirmatively.
+        # Keep instructions polarity-aligned with task.prompt ("Is ... permitted?"), while avoiding "true"/"false" collisions.
         if task.role == "disqualifier":
             return {
                 "type": "choice",
-                "instructions": (
-                    f"Does a policy prohibition, exclusion, or non-stacking rule block or disqualify "
-                    f"this applicant? ({task.prompt})"
-                ),
+                "instructions": task.prompt,
                 "criteria": {
-                    "disqualified": "yes, a prohibition, exclusion, or disqualifier blocks eligibility",
-                    "permitted": "no disqualifier applies and the applicant is allowed",
+                    "permitted": "yes, allowed and no policy exclusion, prohibition, or non-stacking rule blocks it",
+                    "disqualified": "no, prohibited or disqualified by a policy exclusion or non-stacking rule",
                 },
             }
         return {
             "type": "choice",
             "instructions": task.prompt,
             "criteria": {
-                "pass": "requirement satisfied and permitted by the policy",
-                "fail": "requirement not met or fails policy threshold",
+                "pass": "yes, requirement satisfied and permitted by the policy",
+                "fail": "no, requirement not met or fails policy threshold",
             },
         }
     if task.decision_type in ("choice", "classification"):
