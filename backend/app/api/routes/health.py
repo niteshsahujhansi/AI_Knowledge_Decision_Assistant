@@ -18,6 +18,7 @@ router = APIRouter(prefix="/api", tags=["health"])
 
 @router.get("/health")
 def health_check(db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Report SQLAlchemy + Qdrant readiness, resolved AI providers, and upload limits."""
     db_ok = True
     try:
         db.execute(text("SELECT 1"))

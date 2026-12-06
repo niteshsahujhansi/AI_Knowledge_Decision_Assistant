@@ -87,6 +87,7 @@ def predict_with_laya(state_text: str, questions: Dict[str, Any]) -> Dict[str, A
 
 
 def predict_with_laya_safe(state_text: str, questions: Dict[str, Any]) -> Dict[str, Any]:
+    """Run Laya inference on ZeroGPU, seamlessly falling back to Space CPU if ZeroGPU quota runs out."""
     try:
         return predict_with_laya(state_text, questions)
     except Exception as exc:
@@ -124,6 +125,7 @@ async def decide(
     payload: DecideRequest,
     authorization: str | None = Header(default=None),
 ) -> Dict[str, Any]:
+    """Evaluate a batch of structured Laya System 1 tasks in a single non-autoregressive pass."""
     _check_auth(authorization)
     t0 = time.perf_counter()
     try:

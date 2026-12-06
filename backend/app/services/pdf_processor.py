@@ -1,4 +1,11 @@
-"""PDF validation, page-aware text extraction, chunking, and tenant-scoped file storage."""
+"""PDF validation, page-aware text extraction, chunking, and tenant-scoped file storage.
+
+Enforces mandatory assignment upload rules before indexing:
+- Maximum `max_docs_per_org` (10) PDFs per organization (unless replacing an existing doc)
+- Maximum `max_pdf_size_mb` (10 MB) and `max_pages_per_pdf` (20 pages)
+- Magic `%PDF-` signature validation, empty-file rejection, encrypted PDF handling, and
+  extractable-text verification (rejecting scanned image-only PDFs without OCR)
+"""
 
 from __future__ import annotations
 
@@ -37,6 +44,7 @@ class ProcessedPDF:
 
 
 def sanitize_filename(filename: str) -> str:
+    """Strip path segments and unsafe characters to prevent directory traversal on disk."""
     base = Path(filename or "document.pdf").name
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
     if not cleaned:
@@ -47,6 +55,7 @@ def sanitize_filename(filename: str) -> str:
 
 
 def _split_page_text(text: str, chunk_size: int, overlap: int) -> List[str]:
+    """Split a single PDF page into overlapping sentence-aligned chunks preserving page numbers."""
     normalized = re.sub(r"\r\n?", "\n", text)
     normalized = re.sub(r"[ \t]+", " ", normalized)
     normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()

@@ -27,6 +27,7 @@ logger = logging.getLogger("akda.auth")
 
 
 def _set_session_cookie(response: Response, token: str) -> None:
+    """Set HttpOnly SameSite=Lax admin cookie (`Secure` enabled automatically over HTTPS)."""
     is_https = settings.app_base_url.strip().lower().startswith("https://")
     response.set_cookie(
         key="org_session",
@@ -45,6 +46,7 @@ def register_org(
     response: Response,
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    """Create a new organization tenant, provision its initial `ast_` token, and sign in."""
     org_name = payload.organization_name.strip()
     email = payload.email.strip().lower()
     if "@" not in email or "." not in email.split("@")[-1]:
@@ -91,6 +93,7 @@ def login_org(
     response: Response,
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    """Verify organization credentials via PBKDF2 and issue an `adm_` HttpOnly session cookie."""
     email = payload.email.strip().lower()
     org = db.execute(select(Organization).where(Organization.email == email)).scalar_one_or_none()
 

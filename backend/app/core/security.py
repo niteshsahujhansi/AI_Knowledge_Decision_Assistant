@@ -1,4 +1,11 @@
-"""Password hashing, HMAC session tokens, and opaque assistant token helpers."""
+"""Password hashing, HMAC session tokens, and opaque assistant token helpers.
+
+Security Boundaries:
+- Passwords use salted PBKDF2-HMAC-SHA256 (`120_000` iterations) and constant-time digest checks.
+- Admin session tokens carry the `adm_` prefix and an HMAC-SHA256 signature with 7-day expiry.
+- Public visitor assistant tokens carry the `ast_` prefix (random 24-byte URL-safe secret) and
+  are explicitly rejected with HTTP 403 by `verify_session_token` if presented to admin endpoints.
+"""
 
 from __future__ import annotations
 
@@ -51,6 +58,7 @@ def _b64url_decode(data: str) -> bytes:
 
 
 def create_session_token(org_id: int, email: str, org_name: str) -> str:
+    """Issue a signed `adm_` HMAC-SHA256 token scoped to an organization admin session."""
     payload = {
         "typ": "org_admin",
         "org_id": org_id,
@@ -69,6 +77,7 @@ def create_session_token(org_id: int, email: str, org_name: str) -> str:
 
 
 def verify_session_token(token: str) -> dict[str, Any]:
+    """Validate an `adm_` token; explicitly forbid `ast_` visitor tokens with 403 Forbidden."""
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

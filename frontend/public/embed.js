@@ -1,4 +1,7 @@
-/* Embeddable Floating AI Assistant Widget Script (Next.js Host) */
+/* Embeddable Floating AI Assistant Widget Script (Next.js Host)
+ * Injects a fixed bottom-right launcher button + isolated iframe pointing to `/assistant/<token>?embed=1`
+ * so third-party pages embed an organization's assistant without exposing admin credentials or PDFs.
+ */
 (() => {
   const scriptEl = document.currentScript;
   if (!scriptEl) return;

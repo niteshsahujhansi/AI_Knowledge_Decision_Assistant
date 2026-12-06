@@ -138,6 +138,9 @@ export function clearLegacySessionToken(): void {
   }
 }
 
+/**
+ * Same-origin typed API wrapper relying on the HttpOnly `org_session` cookie (via `/api/[...path]`).
+ */
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
 

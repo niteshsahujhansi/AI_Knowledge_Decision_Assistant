@@ -23,6 +23,7 @@ logger = logging.getLogger("akda.assistant")
 
 
 def _resolve_frontend_base_url(request: Request) -> str:
+    """Resolve visitor-facing frontend origin via proxy headers before falling back to APP_BASE_URL."""
     xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
     if xf_host and not xf_host.startswith("testserver"):
         xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip() or "https"
@@ -39,6 +40,7 @@ def _resolve_frontend_base_url(request: Request) -> str:
 
 
 def _build_assistant_bundle(request: Request, token: str) -> Dict[str, Any]:
+    """Build the shareable assistant URL plus ready-to-copy iframe and floating JS snippets."""
     frontend_base = _resolve_frontend_base_url(request)
     assistant_url = f"{frontend_base}/assistant/{token}"
     embed_iframe = (
@@ -116,6 +118,7 @@ def regenerate_assistant_token(
 
 @router.get("/public/{token}")
 def get_public_assistant_metadata(token: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    """Return safe public metadata (org name and uploaded PDF filenames) for a visitor assistant."""
     assistant, org = resolve_assistant_by_token(db, token)
     doc_filenames = list(
         db.execute(

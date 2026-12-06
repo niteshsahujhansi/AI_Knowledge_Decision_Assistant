@@ -82,6 +82,12 @@ async def upload_document(
     current_org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    """Validate, chunk, embed, and index a PDF (or replace an existing one) for `current_org`.
+
+    Reads upload bytes via `_read_upload_bounded` to reject >10 MB payloads early, computes
+    dense+sparse vectors, upserts into Qdrant before committing SQL, and rolls back Qdrant/disk
+    files if SQL persistence fails.
+    """
     org_id = current_org.id
     raw_bytes = await _read_upload_bounded(file, settings.max_pdf_size_bytes)
 
@@ -210,6 +216,7 @@ def delete_document(
     current_org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ) -> Dict[str, str]:
+    """Delete a tenant-owned PDF from SQLAlchemy, Qdrant hybrid collection, and private disk."""
     doc = db.execute(
         select(Document).where(Document.id == doc_id, Document.org_id == current_org.id)
     ).scalar_one_or_none()

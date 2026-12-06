@@ -16,6 +16,10 @@ interface VisitorChatProps {
   isEmbed?: boolean;
 }
 
+/**
+ * Public visitor chat interface backed by `/api/ask` and an opaque `ast_...` assistant token.
+ * Sends recent turns as `history` for follow-up contextualization and displays System 1 decision traces.
+ */
 export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
   const [orgName, setOrgName] = useState("Loading Assistant…");
   const [statusLabel, setStatusLabel] = useState("Connecting");
@@ -124,6 +128,7 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
     const trimmed = question.trim();
     if (!trimmed || sending || statusBad) return;
 
+    // Send up to 8 recent turns (excluding transient status/welcome bubbles) for follow-up resolution
     const historyPayload: ChatTurn[] = messages
       .filter((m) => m.id !== "welcome" && !m.id.startsWith("t_") && !m.id.startsWith("e_"))
       .slice(-8)

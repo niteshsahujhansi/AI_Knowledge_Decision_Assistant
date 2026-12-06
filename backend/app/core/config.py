@@ -75,6 +75,7 @@ class Settings(BaseSettings):
         return self.max_pdf_size_mb * 1024 * 1024
 
     def resolved_llm_provider(self) -> str:
+        """Return explicit LLM provider, or pick the first configured external key in `auto` mode."""
         pref = (self.llm_provider or "auto").lower().strip()
         if pref != "auto":
             return pref
@@ -87,6 +88,7 @@ class Settings(BaseSettings):
         return "local_fallback"
 
     def resolved_system1_provider(self) -> str:
+        """Return explicit System 1 backend, or pick the first configured external backend in `auto` mode."""
         pref = (self.system1_provider or "auto").lower().strip()
         if pref != "auto":
             return pref

@@ -22,6 +22,7 @@ def get_usage_metrics(
     current_org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    """Aggregate tenant-scoped question analytics (grounded answers, conversational, fallback, errors)."""
     stats = db.execute(
         select(
             func.count(UsageLog.id).label("questions_asked"),

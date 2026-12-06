@@ -1,4 +1,14 @@
-"""Qdrant Hybrid Vector Database store (Dense + Sparse IDF + RRF) with strict org_id isolation."""
+"""Qdrant Hybrid Vector Database store (Dense + Sparse IDF + RRF) with strict org_id isolation.
+
+Storage & Isolation Guarantees:
+- Each embedding dimension gets its own Qdrant collection (`{prefix}_hybrid_{dim}`) so tenants
+  can upgrade between 384-dim local vectors, 1536-dim OpenAI, and 3072-dim Gemini embeddings
+  without schema collisions.
+- Every point carries both `dense` (cosine) and `sparse` (`Modifier.IDF`) named vectors alongside
+  integer payload fields `org_id` and `doc_id` (indexed when using remote Qdrant server).
+- Tenant isolation is enforced inside every `Prefetch` filter (`org_id == X`) AND verified by a
+  defensive post-filter check on returned points so cross-tenant leaks cannot occur.
+"""
 
 from __future__ import annotations
 
@@ -59,14 +69,17 @@ def get_qdrant_client() -> QdrantClient:
 
 
 def collection_name_for_dim(vector_dim: int) -> str:
+    """Namespace Qdrant collections by dense dimension so mixed providers coexist safely."""
     return f"{settings.qdrant_collection}_hybrid_{vector_dim}"
 
 
 def make_chunk_point_id(org_id: int, doc_id: int, chunk_index: int) -> str:
+    """Deterministic UUIDv5 point ID enabling idempotent re-upserts per (org, doc, chunk)."""
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"akda:org:{org_id}:doc:{doc_id}:chunk:{chunk_index}"))
 
 
 def ensure_collection(vector_dim: int) -> str:
+    """Create the hybrid collection (named dense + sparse IDF vectors) if it does not yet exist."""
     client = get_qdrant_client()
     cname = collection_name_for_dim(vector_dim)
     existing = {c.name for c in client.get_collections().collections}
@@ -81,6 +94,7 @@ def ensure_collection(vector_dim: int) -> str:
                 "sparse": qm.SparseVectorParams(modifier=qm.Modifier.IDF),
             },
         )
+        # Create payload indexes on remote Qdrant servers for O(log N) tenant-filtered lookups
         if settings.qdrant_url.strip():
             for field_name in ("org_id", "doc_id"):
                 try:
@@ -168,6 +182,7 @@ def hybrid_search_org(
     tenant_filter = qm.Filter(
         must=[qm.FieldCondition(key="org_id", match=qm.MatchValue(value=int(org_id)))]
     )
+    # Over-fetch per branch (3x top_k) so Reciprocal Rank Fusion has rich overlap to fuse
     prefetch_limit = max(top_k * 3, 18)
     prefetches = [
         qm.Prefetch(
@@ -190,6 +205,7 @@ def hybrid_search_org(
             )
         )
 
+    # Execute native Qdrant Reciprocal Rank Fusion (RRF) returning payloads + dense vectors for reranking
     response = client.query_points(
         collection_name=cname,
         prefetch=prefetches,
@@ -202,6 +218,7 @@ def hybrid_search_org(
     candidates: List[Dict[str, Any]] = []
     for pt in response.points:
         payload = pt.payload or {}
+        # Defense-in-depth: double-check tenant ownership before handing chunks back to the pipeline
         if int(payload.get("org_id", -1)) != int(org_id):
             continue
         vec_map = pt.vector if isinstance(pt.vector, dict) else {}

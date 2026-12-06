@@ -1,4 +1,20 @@
-"""End-to-end multi-tenant Question Processing Pipeline (SQLAlchemy + Qdrant + LLM + System 1)."""
+"""End-to-end multi-tenant Question Processing Pipeline (SQLAlchemy + Qdrant + LLM + System 1).
+
+Query-to-Answer Execution Flow:
+0. Token Validation (`resolve_assistant_by_token`): Maps opaque `ast_...` token -> isolated `org_id`.
+   Greetings/capability queries short-circuit safely using only that tenant's SQL `Document` catalog.
+1. Query Planning (`contextualize_and_split_query`): Resolves multi-turn follow-ups against recent
+   history and splits compound questions into <= 3 focused retrieval sub-queries.
+2. Hybrid Retrieval (`_retrieve_merged_chunks`): Fans out Qdrant Hybrid Search (Dense + Sparse IDF RRF)
+   across sub-queries, guarantees top-2 hits per sub-topic, and deduplicates candidates.
+3. System 2 NLU (`understand_and_decompose`): Extracts user facts and decomposes the query into
+   parallel atomic System 1 tasks (`classification`, `score`, `boolean`, `choice`).
+4. Parallel System 1 (`evaluate_decisions_parallel`): Executes typed decisions concurrently.
+5. Application Logic Combiner (`_combine_decisions`): Enforces dimension-aware grounding cutoffs,
+   evaluates eligibility gates/disqualifiers, flags low-confidence conditions, and aligns tiers.
+6. System 2 NLG (`generate_grounded_answer`) + Telemetry (`UsageLog`): Synthesizes grounded prose
+   with `(Filename.pdf — Page N)` citations (or refuses when ungrounded) and logs metrics.
+"""
 
 from __future__ import annotations
 
@@ -27,6 +43,7 @@ logger = logging.getLogger("akda.pipeline")
 
 
 def resolve_assistant_by_token(db: Session, token: str) -> tuple[Assistant, Organization]:
+    """Validate an opaque public `ast_...` token and resolve its active tenant Organization."""
     cleaned = (token or "").strip()
     if not cleaned or not cleaned.startswith("ast_"):
         logger.warning("Rejected invalid assistant token format")
@@ -50,6 +67,7 @@ def resolve_assistant_by_token(db: Session, token: str) -> tuple[Assistant, Orga
     return row[0], row[1]
 
 
+# Polarity markers decouple System 1 choice tier alignment from fixed sample wording
 _NEGATIVE_OPTION_MARKERS = (
     "ineligible",
     "not ",
@@ -65,6 +83,7 @@ _REVIEW_OPTION_MARKERS = ("review", "manual", "conditional", "exception", "insuf
 
 
 def _pick_option_by_polarity(dist: Dict[str, float], want_negative: bool) -> str | None:
+    """Select the highest-probability positive or negative tier label from a System 1 distribution."""
     if not dist:
         return None
     if want_negative:
@@ -88,6 +107,14 @@ def _combine_decisions(
     system1_results: List[Dict[str, Any]],
     question_type: str,
 ) -> Dict[str, Any]:
+    """Deterministic Application Logic Combiner & Grounding Gate (separates rules from LLM prose).
+
+    - Applies a higher relevance cutoff for semantic embeddings (`dim != 384`) whose baseline cosine
+      similarities sit higher than 384-dim lexical hashes.
+    - Checks every `eligibility_gate` and `disqualifier` boolean task independently.
+    - Flags low-confidence System 1 booleans (`< 0.65` for disqualifiers, `< 0.60` for gates) so
+      borderline zero-shot classifications require Stage 2 policy verification.
+    """
     max_retrieval = chunks[0].combined_score if chunks else 0.0
     is_semantic_dim = bool(chunks) and chunks[0].vector_dim != 384
     min_relevance = (
@@ -101,8 +128,10 @@ def _combine_decisions(
     )
     evidence_score = float(score_tasks[0]["value"]) if score_tasks else 1.0
 
+    # Grounding requires sufficient retrieval score AND System 1 evidence support (>= 1.7 / 5.0)
     grounded = bool(chunks) and (max_retrieval >= min_relevance) and (evidence_score >= 1.7)
     if is_semantic_dim and chunks:
+        # Prevent pure semantic-baseline cosine drift on unrelated words from passing as grounded
         grounded = grounded and (chunks[0].keyword_score >= 0.05 or chunks[0].vector_score >= 0.55)
     if question_type == "out_of_scope":
         grounded = False
@@ -135,6 +164,7 @@ def _combine_decisions(
                     choice_tasks[0]["value"] = best
                     choice_tasks[0]["confidence"] = max(dist[best], 0.85)
         elif low_conf_bools:
+            # Avoid asserting `all_conditions_met=True` when a System 1 gate/disqualifier is near 50/50
             verdict = f"Needs Policy Verification ({len(low_conf_bools)} low-confidence System 1 condition(s))"
             all_conditions_met = None
         else:
@@ -170,9 +200,11 @@ def _combine_decisions(
 
 
 def _dedupe_citations(chunks: List[RetrievedChunk], max_refs: int = 4) -> List[Dict[str, Any]]:
+    """Deduplicate retrieved chunks to unique (filename, page_number) references for the UI."""
     seen = set()
     citations: List[Dict[str, Any]] = []
     for c in chunks:
+        # Skip weak tail chunks once at least one strong citation has been selected
         if c.combined_score < settings.grounding_min_relevance * 0.5 and citations:
             continue
         key = (c.filename, c.page_number)
@@ -200,7 +232,11 @@ async def _retrieve_merged_chunks(
     sub_queries: List[str],
     top_k: int,
 ) -> List[RetrievedChunk]:
-    """Retrieve chunks per sub-query and merge while preserving top hits for each sub-topic."""
+    """Retrieve chunks per sub-query and merge while preserving top hits for each sub-topic.
+
+    For compound questions (e.g., quiet hours AND pet rules), reserving each sub-query's top-2
+    chunks prevents a high-scoring single sub-topic from crowding out the second topic.
+    """
     if len(sub_queries) <= 1:
         q = sub_queries[0] if sub_queries else ""
         return await retrieve_org_chunks(db=db, org_id=org_id, query=q, top_k=top_k)
@@ -265,6 +301,7 @@ _CAPABILITY_PHRASES = {
 
 
 def _classify_greeting_or_capability(question: str) -> str | None:
+    """Detect pure greetings or meta capability queries so we avoid empty-vector Qdrant lookups."""
     norm = re.sub(r"[^a-z0-9\s]", "", question.lower()).strip()
     norm = re.sub(r"\s+", " ", norm)
     if not norm:
@@ -285,8 +322,10 @@ async def process_visitor_question(
     raw_question: str,
     history: List[Dict[str, str]] | None = None,
 ) -> Dict[str, Any]:
+    """Execute the full multi-tenant question-answering and System 1 decision pipeline."""
     start = time.perf_counter()
 
+    # Step 0: Resolve opaque visitor token strictly to its owning tenant Organization
     _, org = resolve_assistant_by_token(db, token)
     org_id = org.id
     org_name = org.name
@@ -303,6 +342,8 @@ async def process_visitor_question(
             detail="Question is too long (maximum 2000 characters).",
         )
 
+    # Fast-path for greetings / capability queries: reply with tenant's own PDF titles only
+    # (logged as status="conversational" so grounded KB metrics remain uninflated)
     conv_kind = _classify_greeting_or_capability(question)
     if conv_kind is not None:
         doc_names = db.execute(
@@ -376,6 +417,7 @@ async def process_visitor_question(
         }
 
     try:
+        # Step 1: Contextualize multi-turn follow-ups and split compound queries for retrieval
         query_plan = await contextualize_and_split_query(question, history or [])
         effective_question = query_plan.standalone_question
         logger.info(
@@ -384,27 +426,32 @@ async def process_visitor_question(
             query_plan.is_follow_up,
             len(query_plan.sub_queries),
         )
+        # Step 2: Tenant-isolated Qdrant Hybrid Search (Dense + Sparse IDF -> RRF) + rerank
         chunks = await _retrieve_merged_chunks(
             db=db,
             org_id=org_id,
             sub_queries=query_plan.sub_queries,
             top_k=settings.top_k_chunks,
         )
+        # Step 3: LLM Stage 1 (NLU) extracts facts and emits atomic System 1 decision tasks
         analysis = await understand_and_decompose(
             effective_question,
             chunks,
             override_facts=query_plan.merged_facts if query_plan.is_follow_up else None,
         )
+        # Step 4: Execute all System 1 decisions concurrently (or batched in laya_cloud)
         system1_results = await evaluate_decisions_parallel(
             tasks=analysis.decision_tasks,
             chunks=chunks,
             extracted_facts=analysis.extracted_facts,
         )
+        # Step 5: Deterministic Application Logic combines System 1 gates + grounding thresholds
         combined_decision = _combine_decisions(
             chunks=chunks,
             system1_results=system1_results,
             question_type=analysis.question_type,
         )
+        # Step 6: LLM Stage 2 (NLG) generates grounded answer with page citations (or refuses)
         answer_text, answer_provider = await generate_grounded_answer(
             question=effective_question,
             analysis=analysis,

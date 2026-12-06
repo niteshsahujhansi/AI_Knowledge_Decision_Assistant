@@ -1,4 +1,19 @@
-"""Scalable tenant-isolated hybrid retrieval via Qdrant (Dense + Sparse RRF) and top-k reranking."""
+"""Scalable tenant-isolated hybrid retrieval via Qdrant (Dense + Sparse RRF) and top-k reranking.
+
+Retrieval Architecture Summary:
+1. Sparse Signal: Deterministic 31-bit blake2b hashed unigrams + bigrams with sublinear TF
+   (1 + log(tf)), paired with Qdrant's collection-level IDF modifier (`Modifier.IDF`).
+2. Dense Signal: Either external semantic embeddings (OpenAI `text-embedding-3-small` or Gemini
+   `gemini-embedding-001` batched at <=80 chunks/request) or a zero-dependency 384-dim signed
+   random-projection hash (`_local_dense_embedding`) for offline/deterministic mode.
+3. Multi-Phase Retrieval (`retrieve_org_chunks`):
+   - Phase 1: Discover active vector dimensions for `org_id` from SQLAlchemy (`Document.vector_dim`).
+   - Phase 2: Build sparse + dense query vectors per active dimension.
+   - Phase 3: Run Qdrant native Hybrid Search (`Prefetch(dense) + Prefetch(sparse) -> Fusion.RRF`)
+     strictly filtered by `org_id`.
+   - Phase 4: Re-score ONLY the returned top candidates (`O(k)` instead of scanning the corpus)
+     using calibrated lexical TF-IDF + query coverage + dense cosine + Qdrant RRF signal.
+"""
 
 from __future__ import annotations
 
@@ -35,6 +50,8 @@ STOPWORDS = {
 
 @dataclass
 class RetrievedChunk:
+    """Single retrieved PDF chunk along with decomposed lexical, dense, and final scores."""
+
     chunk_id: str
     doc_id: int
     org_id: int
@@ -49,22 +66,29 @@ class RetrievedChunk:
 
     @property
     def citation(self) -> str:
+        """Human-readable inline citation required by the assignment (Filename.pdf — Page N)."""
         return f"{self.filename} — Page {self.page_number}"
 
 
 def tokenize(text: str) -> List[str]:
+    """Extract lowercase alphanumeric/decimal tokens while preserving numbers like '3.75'."""
     tokens = re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
     return [t for t in tokens if t not in STOPWORDS and len(t) > 1]
 
 
 def _ngram_tokens(text: str) -> List[str]:
+    """Combine content unigrams with adjacent word bigrams to reward phrase matches (e.g. 'quiet_hours')."""
     unigrams = tokenize(text)
     bigrams = [f"{unigrams[i]}_{unigrams[i+1]}" for i in range(len(unigrams) - 1)]
     return unigrams + bigrams
 
 
 def build_sparse_vector(text: str) -> Tuple[List[int], List[float]]:
-    """Build deterministic hashed sparse vector (sublinear TF) for Qdrant SparseVectorParams(IDF)."""
+    """Build deterministic hashed sparse vector (sublinear TF) for Qdrant SparseVectorParams(IDF).
+
+    Using blake2b (masked to 31-bit non-negative ints) avoids maintaining a mutable global vocabulary
+    table across restarts while still feeding Qdrant's built-in IDF weighting at query time.
+    """
     terms = _ngram_tokens(text)
     if not terms:
         return [], []
@@ -80,6 +104,12 @@ def build_sparse_vector(text: str) -> Tuple[List[int], List[float]]:
 
 
 def _local_dense_embedding(text: str, dim: int = LOCAL_EMBED_DIM) -> List[float]:
+    """Deterministic L2-normalized feature-hashing vector used in offline/local_fallback mode.
+
+    Combines whole-word features (weight 2.0), adjacent bigrams (1.5), and overlapping char
+    3-grams (0.5) with +/-1 random signs (Weinberger feature hashing) to approximate similarity
+    without requiring native OpenMP/scikit-learn DLLs or external API keys.
+    """
     vec = np.zeros(dim, dtype=np.float32)
     raw_tokens = re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
     content_tokens = [t for t in raw_tokens if t not in STOPWORDS]
@@ -93,6 +123,7 @@ def _local_dense_embedding(text: str, dim: int = LOCAL_EMBED_DIM) -> List[float]
     for i in range(len(content_tokens) - 1):
         features.append((f"b:{content_tokens[i]}_{content_tokens[i+1]}", 1.5))
 
+    # Keep raw tokens only when all words were stopwords so non-empty inputs stay searchable
     if not features:
         for tok in raw_tokens:
             features.append((f"w:{tok}", 1.0))
@@ -101,6 +132,7 @@ def _local_dense_embedding(text: str, dim: int = LOCAL_EMBED_DIM) -> List[float]
         digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
         val = int.from_bytes(digest, "little")
         idx = val % dim
+        # Use a higher digest bit as sign (+/-1) to reduce hash-collision bias
         sign = 1.0 if ((val >> 8) & 1) == 0 else -1.0
         vec[idx] += sign * weight
 
@@ -111,6 +143,13 @@ def _local_dense_embedding(text: str, dim: int = LOCAL_EMBED_DIM) -> List[float]
 
 
 async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
+    """Compute dense vectors using the configured LLM provider (strictly, no silent fallback).
+
+    - `openai` -> `POST /v1/embeddings` (`openai_embedding_model`)
+    - `gemini` -> `POST ...:batchEmbedContents` chunked in batches of 80 (`gemini_embedding_model`)
+    - `local_fallback` / `openai_compatible` -> `_local_dense_embedding` (`384`-dim)
+    Raises 503 if keys are missing or 502 if the external embedding API fails.
+    """
     if not texts:
         return []
     provider = settings.resolved_llm_provider()
@@ -188,10 +227,12 @@ async def compute_embeddings(texts: Sequence[str]) -> List[List[float]]:
 
 
 def compute_embeddings_sync(texts: Sequence[str]) -> List[List[float]]:
+    """Synchronous 384-dim local embedding helper used by offline tests and fallback seeding."""
     return [_local_dense_embedding(t) for t in texts]
 
 
 def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    """Clamped non-negative cosine similarity between two equal-length dense vectors."""
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
     a = np.asarray(vec_a, dtype=np.float32)
@@ -203,6 +244,11 @@ def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
 
 
 def _tfidf_cosine_top_k(query: str, docs: List[str]) -> List[float]:
+    """Compute pure-Python smoothed TF-IDF cosine similarity over the small top-k candidate set.
+
+    Runs only on Qdrant's pre-filtered candidate slice (`<= 2 * top_k`), keeping query-time cost
+    independent of total tenant corpus size while giving a clean [0, 1] lexical grounding signal.
+    """
     if not docs:
         return []
     q_terms = _ngram_tokens(query)
@@ -333,7 +379,7 @@ async def retrieve_org_chunks(
         )
         return []
 
-    # Phase 4: Calibrated lexical + dense reranking over Qdrant candidates
+    # Phase 4: Calibrated lexical + dense + Qdrant RRF reranking over candidate hits
     t_p4 = time.perf_counter()
     contents = [c["content"] for c in candidates]
     tfidf_scores = _tfidf_cosine_top_k(query, contents)
@@ -342,11 +388,13 @@ async def retrieve_org_chunks(
     results: List[RetrievedChunk] = []
     for i, cand in enumerate(candidates):
         c_tokens = set(tokenize(cand["content"]))
+        # Query-term recall: fraction of unique non-stopword query terms present in the chunk
         overlap = (len(q_tokens & c_tokens) / len(q_tokens)) if q_tokens else 0.0
         q_vec = query_vecs_by_dim[cand["_dim"]]
         v_score = _cosine_similarity(q_vec, cand.get("dense_vector", []))
         kw_score = 0.55 * tfidf_scores[i] + 0.45 * overlap
         rrf_signal = min(1.0, max(0.0, float(cand.get("rrf_score", 0.0))))
+        # Blend lexical accuracy (0.50), dense semantics (0.38), and Qdrant RRF agreement (0.12)
         combined = 0.50 * kw_score + 0.38 * v_score + 0.12 * rrf_signal
         results.append(
             RetrievedChunk(

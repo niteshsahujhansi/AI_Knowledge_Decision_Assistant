@@ -1,4 +1,14 @@
-"""LLM Provider (System 2): Question Understanding/Decomposition & Grounded Answer Generation."""
+"""LLM Provider (System 2): Question Understanding/Decomposition & Grounded Answer Generation.
+
+Separation of Responsibilities (per Assignment Section 6 & 8):
+- System 2 handles language tasks only: follow-up resolution, entity/fact extraction,
+  atomic task decomposition (`understand_and_decompose`), and final grounded prose
+  synthesis (`generate_grounded_answer`).
+- Typed decisions (`classification`, `boolean`, `choice`, `score`) are delegated to
+  `system1_engine.py`, never decided monolithically inside a single LLM prompt.
+- Provider routing is strictly explicit: cloud providers (`openai`, `gemini`, `openai_compatible`)
+  raise HTTP 503/502 when keys are missing or upstream calls fail, never falling back silently.
+"""
 
 from __future__ import annotations
 
@@ -182,6 +192,7 @@ async def _call_compat_text(system_prompt: str, user_prompt: str) -> str:
 
 
 def _extract_gemini_text(data: Dict[str, Any]) -> str:
+    """Concatenate non-thought text parts from Gemini responses (skips reasoning/thought blocks)."""
     parts = data["candidates"][0]["content"]["parts"]
     texts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
     if not texts:
@@ -190,6 +201,7 @@ def _extract_gemini_text(data: Dict[str, Any]) -> str:
 
 
 async def _call_gemini_json(system_prompt: str, user_prompt: str) -> Dict[str, Any]:
+    """Call Gemini REST generateContent in strict JSON mode using header-based API key auth."""
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{settings.gemini_model}:generateContent"
@@ -433,6 +445,7 @@ def _local_contextualize_and_split(question: str, history: List[Dict[str, str]])
 
 
 def _resolve_llm_or_raise() -> str:
+    """Resolve active LLM provider and enforce required credentials before making network calls."""
     provider = settings.resolved_llm_provider()
     if provider == "openai" and not settings.openai_api_key.strip():
         raise HTTPException(
@@ -712,6 +725,7 @@ async def understand_and_decompose(
     chunks: List[RetrievedChunk],
     override_facts: Dict[str, Any] | None = None,
 ) -> QuestionAnalysis:
+    """Stage 1 NLU: extract structured facts and emit parallel System 1 DecisionTask specs."""
     provider = _resolve_llm_or_raise()
     if provider == "local_fallback":
         return _local_decompose(question, chunks, override_facts=override_facts)
@@ -878,6 +892,8 @@ async def generate_grounded_answer(
     chunks: List[RetrievedChunk],
     sub_queries: List[str] | None = None,
 ) -> tuple[str, str]:
+    """Stage 2 NLG: synthesize a citation-backed answer or short-circuit via grounding_guard."""
+    # Never invoke the generative LLM when grounding failed — prevents hallucination and saves cost
     if not combined_decision.get("grounded", False):
         return (
             "I could not find relevant information in this organization's uploaded knowledge base "

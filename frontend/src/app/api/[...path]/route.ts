@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 
 const BACKEND_URL = (process.env.BACKEND_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 
+/**
+ * Same-origin Next.js catch-all API proxy forwarding `/api/*` requests to FastAPI.
+ * Keeping traffic same-origin lets HttpOnly `org_session` cookies work cleanly without CORS issues,
+ * while forwarding `X-Forwarded-Host` / `X-Forwarded-Proto` preserves hosted URLs for embed snippets.
+ */
 async function proxy(request: NextRequest, context: { params: Promise<{ path: string[] }> }) {
   const { path } = await context.params;
   const targetUrl = `${BACKEND_URL}/api/${path.join("/")}${request.nextUrl.search}`;

@@ -1,4 +1,10 @@
-"""System 1 Decision Models: Typed, Parallel, Non-Autoregressive Decisions."""
+"""System 1 Decision Models: Typed, Parallel, Non-Autoregressive Decisions.
+
+Evaluates structured tasks emitted by Stage 1 LLM (`classification`, `boolean`, `choice`, `score`)
+using either external System 1 engines (`laya_cloud`, `typesafe_jev`, `laya`) or the calibrated
+deterministic local engine (`local_system1`) with explicit rule matching + generic numeric threshold
+parsing, softmax probability distributions, and sigmoid confidence scoring.
+"""
 
 from __future__ import annotations
 
@@ -514,7 +520,11 @@ def _format_laya_state(
     chunks: List[RetrievedChunk],
     extracted_facts: Dict[str, Any],
 ) -> str:
-    """Format user facts cleanly (avoiding raw Python True/False tokens) alongside top policy excerpts."""
+    """Format user facts cleanly (avoiding raw Python True/False tokens) alongside top policy excerpts.
+
+    Formatting booleans as 'yes'/'no' avoids lexical collision between Python's `True` token
+    and System 1 choice labels when evaluated by Laya's non-autoregressive encoder.
+    """
     fact_parts: List[str] = []
     for k, v in extracted_facts.items():
         if isinstance(v, bool):
@@ -735,6 +745,7 @@ async def evaluate_decisions_parallel(
     chunks: List[RetrievedChunk],
     extracted_facts: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
+    """Run all System 1 decisions concurrently (`laya_cloud` batches in a single forward pass)."""
     if not tasks:
         return []
     t0 = time.perf_counter()

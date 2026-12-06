@@ -22,6 +22,7 @@ class Base(DeclarativeBase):
 
 
 class Organization(Base):
+    """Registered SaaS tenant owning isolated PDF documents, usage logs, and an Assistant."""
     __tablename__ = "organizations"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -42,6 +43,7 @@ class Organization(Base):
 
 
 class Assistant(Base):
+    """Public-facing visitor assistant token (1:1 with Organization, decoupled from admin auth)."""
     __tablename__ = "assistants"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -59,6 +61,7 @@ class Assistant(Base):
 
 
 class Document(Base):
+    """Metadata for an uploaded tenant PDF (raw chunk text & vectors live exclusively in Qdrant)."""
     __tablename__ = "documents"
     __table_args__ = (Index("ix_documents_org_id", "org_id"),)
 
@@ -79,6 +82,7 @@ class Document(Base):
 
 
 class UsageLog(Base):
+    """Per-question audit & analytics log scoped by org_id (status, citations, latency_ms)."""
     __tablename__ = "usage_logs"
     __table_args__ = (Index("ix_usage_logs_org_id", "org_id"),)
 

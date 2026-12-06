@@ -24,6 +24,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/**
+ * Authenticated organization admin workspace for PDF uploads/replacement,
+ * shareable assistant URLs/embeds, and tenant-scoped usage metrics.
+ */
 export function DashboardView({ org, onAnnounce }: DashboardViewProps) {
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [limits, setLimits] = useState<KnowledgeLimits>({
