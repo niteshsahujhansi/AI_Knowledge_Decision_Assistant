@@ -70,7 +70,7 @@ cp .env.example .env
   - **Option A (Docker Qdrant Server):** Run `docker compose up -d qdrant` and set `QDRANT_URL=http://localhost:6333` in `.env`.
   - **Option B (Zero-Setup Local Qdrant):** Leave `QDRANT_URL=` empty; `qdrant-client` stores vectors locally under `./data/qdrant`.
 - **SQLAlchemy ORM**: Defaults to `DATABASE_URL=sqlite:///./data/app.db` (or set a PostgreSQL URL).
-- **LLM & System 1**: Leave API keys empty with `ALLOW_LOCAL_FALLBACK=true` (default) to run immediately with `local_fallback` + calibrated `local_system1`, or configure `OPENAI_API_KEY`, `GEMINI_API_KEY` (`GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`), `TYPESAFE_API_KEY`, `LAYA_API_URL` (deployable for free via `laya_space/` on Hugging Face Spaces), or `ENABLE_LAYA_LOCAL=true`. Set `ALLOW_LOCAL_FALLBACK=false` in strict mode to disable all local fallbacks and fail loudly (`502`/`503`) if external keys are missing or unreachable.
+- **LLM & System 1**: Leave API keys empty with `ALLOW_LOCAL_FALLBACK=true` (default) to run immediately with `local_fallback` + calibrated `local_system1`, or configure `OPENAI_API_KEY`, `GEMINI_API_KEY` (`GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`), `TYPESAFE_API_KEY`, `LAYA_API_URL` (deployable for free via `laya_space/` on Hugging Face Spaces), or `ENABLE_LAYA_LOCAL=true`. Set `ALLOW_LOCAL_FALLBACK=false` in strict mode to disable all local fallbacks and fail loudly (`502`/`503`) if external keys are missing or unreachable, and use `ENABLE_DECISION_MODEL=true|false` to enable or disable the System 1 decision model independently.
 
 ### 2. Start the FastAPI Backend (Terminal 1)
 ```bash

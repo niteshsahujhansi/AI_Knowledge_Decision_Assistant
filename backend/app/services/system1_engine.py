@@ -685,6 +685,9 @@ async def evaluate_decisions_parallel(
         return []
     t0 = time.perf_counter()
     provider = settings.resolved_system1_provider()
+    if provider == "disabled":
+        logger.info("System 1 decision model disabled (ENABLE_DECISION_MODEL=false); skipped %s task(s).", len(tasks))
+        return []
     if provider == "laya_cloud":
         try:
             if not settings.laya_api_url.strip():

@@ -449,3 +449,62 @@ def test_request_id_header_and_structured_logging(client, caplog):
         "[Retrieval Phase 0: Merge & Deduplicate]",
     ):
         assert expected_phase in messages, f"Missing retrieval phase log: {expected_phase}"
+
+
+def test_enable_decision_model_false_skips_system1(client, monkeypatch):
+    from app.core.config import settings
+
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+
+    monkeypatch.setattr(settings, "enable_decision_model", False)
+    monkeypatch.setattr(settings, "allow_local_fallback", False)
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key")
+    monkeypatch.setattr(settings, "system1_provider", "laya_cloud")
+    monkeypatch.setattr(settings, "laya_api_url", "")
+
+    async def ok_gemini_json(*args, **kwargs):
+        return {
+            "question_type": "direct_info",
+            "intent_summary": "Check quiet hours",
+            "extracted_facts": {},
+            "requires_structured_decisions": False,
+            "decision_tasks": [
+                {
+                    "id": "d1",
+                    "decision_type": "score",
+                    "role": "evidence_support",
+                    "prompt": "How strong is the evidence?",
+                    "scale": [1, 5],
+                }
+            ],
+        }
+
+    async def ok_gemini_text(*args, **kwargs):
+        return "Quiet hours run Sunday-Thursday 10:00 PM to 7:00 AM (Campus_Housing_Policy.pdf — Page 1)."
+
+    monkeypatch.setattr("app.services.llm_provider._call_gemini_json", ok_gemini_json)
+    monkeypatch.setattr("app.services.llm_provider._call_gemini_text", ok_gemini_text)
+
+    health = client.get("/api/health").json()
+    assert health["decision_model_enabled"] is False
+    assert health["system1_provider"] == "disabled"
+
+    resp = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What are the quiet hours in Horizon residence halls?"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["grounded"] is True
+    assert data["pipeline_trace"]["system1_engine"] == "disabled"
+    assert data["pipeline_trace"]["parallel_decisions"] == []
+    assert data["pipeline_trace"]["combined_result"]["decision_model_enabled"] is False
+
+    # Out-of-scope still fails grounding even when decision model is disabled
+    oos = client.post(
+        "/api/ask",
+        json={"token": h_ast, "question": "What is the campus parking permit fee for electric motorcycles?"},
+    )
+    assert oos.status_code == 200
+    assert oos.json()["grounded"] is False

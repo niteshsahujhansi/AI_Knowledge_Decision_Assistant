@@ -114,6 +114,7 @@ export interface AskResponse {
 export interface HealthInfo {
   status: string;
   allow_local_fallback: boolean;
+  decision_model_enabled: boolean;
   llm_provider: string;
   system1_provider: string;
   vector_db: string;

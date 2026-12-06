@@ -48,6 +48,8 @@ api = FastAPI(
 
 _agent = None
 _agent_lock = threading.Lock()
+_cpu_agent = None
+_cpu_agent_lock = threading.Lock()
 
 
 def get_agent():
@@ -64,10 +66,32 @@ def get_agent():
     return _agent
 
 
+def get_cpu_agent():
+    global _cpu_agent
+    if _cpu_agent is None:
+        with _cpu_agent_lock:
+            if _cpu_agent is None:
+                from laya import Agent  # type: ignore
+
+                t0 = time.perf_counter()
+                logger.info("Loading CPU Laya model %s (ZeroGPU quota fallback)...", MODEL_NAME)
+                _cpu_agent = Agent(MODEL_NAME)
+                logger.info("Loaded CPU Laya model %s in %.2fs", MODEL_NAME, time.perf_counter() - t0)
+    return _cpu_agent
+
+
 @spaces.GPU(duration=30)
 def predict_with_laya(state_text: str, questions: Dict[str, Any]) -> Dict[str, Any]:
     agent = get_agent()
     return agent.predict(state_text, questions)
+
+
+def predict_with_laya_safe(state_text: str, questions: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        return predict_with_laya(state_text, questions)
+    except Exception as exc:
+        logger.warning("ZeroGPU Laya call failed (%s); running CPU Laya inside Space.", exc)
+        return get_cpu_agent().predict(state_text, questions)
 
 
 class DecideRequest(BaseModel):
@@ -103,7 +127,7 @@ async def decide(
     _check_auth(authorization)
     t0 = time.perf_counter()
     try:
-        result = await asyncio.to_thread(predict_with_laya, payload.state, payload.questions)
+        result = await asyncio.to_thread(predict_with_laya_safe, payload.state, payload.questions)
     except Exception as exc:
         logger.exception("Laya inference error questions=%s state_chars=%s", len(payload.questions), len(payload.state))
         raise HTTPException(
@@ -121,7 +145,7 @@ async def decide(
 
 def run_ui_demo(state_text: str, questions_json: str) -> str:
     questions = json.loads(questions_json)
-    result = predict_with_laya(state_text, questions)
+    result = predict_with_laya_safe(state_text, questions)
     return json.dumps(result, indent=2)
 
 

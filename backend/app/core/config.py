@@ -32,8 +32,9 @@ class Settings(BaseSettings):
     qdrant_path: str = str(REPO_ROOT / "data" / "qdrant")
     qdrant_collection: str = "org_knowledge_chunks"
 
-    # Local Fallback Switch (set false in strict cloud/production mode)
+    # Local Fallback & Decision Model Switches
     allow_local_fallback: bool = True
+    enable_decision_model: bool = True
 
     # LLM (System 2) settings
     llm_provider: str = "auto"  # auto | openai | gemini | openai_compatible | local_fallback
@@ -91,6 +92,8 @@ class Settings(BaseSettings):
         return "local_fallback" if self.allow_local_fallback else "unconfigured"
 
     def resolved_system1_provider(self) -> str:
+        if not self.enable_decision_model:
+            return "disabled"
         pref = (self.system1_provider or "auto").lower().strip()
         if pref == "local_system1":
             return "local_system1" if self.allow_local_fallback else "unconfigured"
