@@ -214,18 +214,19 @@ def _evaluate_numeric_or_attribute_rule(
                     "citation": cit,
                 }
 
-    if fkey == "in_probation" and bool(fval):
+    if fkey == "in_probation":
+        in_prob = bool(fval)
         for sent, cit in sentences:
             sl = sent.lower()
             if "probation" in sl:
-                disqualified = any(w in sl for w in ("not eligible", "ineligible", "cannot", "must complete", "after probation"))
-                passed = not disqualified
+                rule_restricts = any(w in sl for w in ("not eligible", "ineligible", "cannot", "must complete", "after probation", "before taking"))
+                passed = (not in_prob) if rule_restricts else True
                 prob = 0.93 if passed else 0.07
                 return {
                     "value": passed,
                     "probability": prob,
                     "confidence": max(prob, 1.0 - prob),
-                    "evidence": f"Probation rule: \"{sent}\"",
+                    "evidence": f"Probation rule (in_probation={in_prob}): \"{sent}\"",
                     "citation": cit,
                 }
 
@@ -401,7 +402,7 @@ async def _call_typesafe_jev(
     payload: Dict[str, Any] = {
         "state": {
             "extracted_facts": extracted_facts,
-            "evidence": [{"source": c.citation, "text": c.content} for c in chunks[:4]],
+            "evidence": [{"source": c.citation, "text": c.content} for c in chunks[:6]],
         },
         "question": task.prompt,
         "type": "noul" if task.decision_type == "boolean" else task.decision_type,
@@ -460,7 +461,7 @@ def _format_laya_state(
         else:
             fact_parts.append(f"{k}={v}")
     facts_line = ", ".join(fact_parts) if fact_parts else "none"
-    excerpts = "\n\n".join(f"[{c.citation}] {c.content}" for c in chunks[:4])
+    excerpts = "\n\n".join(f"[{c.citation}] {c.content}" for c in chunks[:6])
     return f"Applicant / User Facts: {facts_line}\n\nPolicy Excerpts:\n{excerpts}"
 
 

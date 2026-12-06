@@ -345,7 +345,8 @@ async def retrieve_org_chunks(
         q_vec = query_vecs_by_dim[cand["_dim"]]
         v_score = _cosine_similarity(q_vec, cand.get("dense_vector", []))
         kw_score = 0.55 * tfidf_scores[i] + 0.45 * overlap
-        combined = 0.58 * kw_score + 0.42 * v_score
+        rrf_signal = min(1.0, max(0.0, float(cand.get("rrf_score", 0.0))))
+        combined = 0.50 * kw_score + 0.38 * v_score + 0.12 * rrf_signal
         results.append(
             RetrievedChunk(
                 chunk_id=cand["point_id"],

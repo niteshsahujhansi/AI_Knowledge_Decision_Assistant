@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List
 
@@ -12,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import Assistant, Organization, UsageLog
+from app.db.models import Assistant, Document, Organization, UsageLog
 from app.services.llm_provider import (
     contextualize_and_split_query,
     generate_grounded_answer,
@@ -55,7 +56,10 @@ def _combine_decisions(
     question_type: str,
 ) -> Dict[str, Any]:
     max_retrieval = chunks[0].combined_score if chunks else 0.0
-    score_tasks = [r for r in system1_results if r["decision_type"] == "score" and r["role"] == "evidence_support"]
+    score_tasks = (
+        [r for r in system1_results if r["decision_type"] == "score" and r["role"] == "evidence_support"]
+        or [r for r in system1_results if r["decision_type"] == "score"]
+    )
     evidence_score = float(score_tasks[0]["value"]) if score_tasks else 1.0
 
     grounded = bool(chunks) and (max_retrieval >= settings.grounding_min_relevance) and (evidence_score >= 1.7)
@@ -65,7 +69,11 @@ def _combine_decisions(
     bool_tasks = [r for r in system1_results if r["decision_type"] == "boolean"]
     gate_failures = [b for b in bool_tasks if b["role"] == "eligibility_gate" and not b["value"]]
     disqualifier_failures = [b for b in bool_tasks if b["role"] == "disqualifier" and not b["value"]]
-    low_conf_bools = [b for b in bool_tasks if float(b.get("confidence", 1.0)) < 0.60]
+    low_conf_bools = [
+        b
+        for b in bool_tasks
+        if float(b.get("confidence", 1.0)) < (0.65 if b.get("role") == "disqualifier" else 0.60)
+    ]
     all_passed = (len(gate_failures) == 0) and (len(disqualifier_failures) == 0)
 
     choice_tasks = [r for r in system1_results if r["decision_type"] == "choice" and r["role"] == "policy_tier"]
@@ -201,6 +209,32 @@ async def _retrieve_merged_chunks(
     return final_chunks
 
 
+_GREETINGS = {
+    "hi", "hii", "hello", "helo", "hey", "greetings",
+    "good morning", "good afternoon", "good evening",
+}
+_CAPABILITY_PHRASES = {
+    "help", "what can you do", "what you can do", "what can you do for me",
+    "what you can do for me", "how can you help", "how can you help me",
+    "who are you", "what are you", "what do you do",
+}
+
+
+def _classify_greeting_or_capability(question: str) -> str | None:
+    norm = re.sub(r"[^a-z0-9\s]", "", question.lower()).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    if not norm:
+        return None
+    if norm in _GREETINGS:
+        return "greeting"
+    if norm in _CAPABILITY_PHRASES:
+        return "capability"
+    words = norm.split()
+    if len(words) <= 3 and words[0] in {"hi", "hello", "hey"} and len(words) == 2 and words[1] in {"there", "bot", "assistant", "team"}:
+        return "greeting"
+    return None
+
+
 async def process_visitor_question(
     db: Session,
     token: str,
@@ -224,6 +258,77 @@ async def process_visitor_question(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Question is too long (maximum 2000 characters).",
         )
+
+    conv_kind = _classify_greeting_or_capability(question)
+    if conv_kind is not None:
+        doc_names = db.execute(
+            select(Document.filename).where(Document.org_id == org_id).order_by(Document.id.asc())
+        ).scalars().all()
+        docs_summary = ", ".join(doc_names) if doc_names else "no documents uploaded yet"
+        if conv_kind == "greeting":
+            answer_text = (
+                f"Hello! I am the **{org_name}** Knowledge & Decision Assistant. "
+                f"Ask me policy questions, procedure steps, plan comparisons, or multi-condition eligibility questions "
+                f"based on this organization's documents ({docs_summary})."
+            )
+        else:
+            answer_text = (
+                f"As the **{org_name}** Assistant, I can help you with:\n"
+                f"- Direct policy lookups, procedures, and comparisons\n"
+                f"- Multi-condition eligibility & rule checks (evaluated via structured System 1 decisions + grounded LLM explanations)\n"
+                f"- Grounded answers with exact PDF page citations from: {docs_summary}\n\n"
+                f"If a topic is not covered in those documents, I will let you know rather than guessing."
+            )
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        combined_meta = {
+            "grounded": True,
+            "max_retrieval_score": 1.0,
+            "evidence_support_score": 5.0,
+            "conditions_evaluated": 0,
+            "conditions_passed": 0,
+            "uncertain_conditions": 0,
+            "all_conditions_met": None,
+            "verdict": None,
+            "overall_confidence": 1.0,
+            "parallel_tasks_executed": 0,
+        }
+        pipeline_trace = {
+            "organization": org_name,
+            "is_follow_up": False,
+            "standalone_question": question,
+            "sub_queries": [question],
+            "llm_understanding_provider": "conversational_guard",
+            "llm_answer_provider": "conversational_guard",
+            "system1_engine": "none",
+            "question_type": "conversational_meta",
+            "intent_summary": f"Respond to visitor {conv_kind} using tenant document catalog.",
+            "extracted_facts": {},
+            "parallel_decisions": [],
+            "combined_result": combined_meta,
+            "retrieved_chunk_count": 0,
+            "latency_ms": latency_ms,
+        }
+        db.add(
+            UsageLog(
+                org_id=org_id,
+                question=question,
+                question_type="conversational_meta",
+                status="answered",
+                decision_summary_json=json.dumps(combined_meta),
+                citations_json="[]",
+                latency_ms=latency_ms,
+            )
+        )
+        db.commit()
+        logger.info("[Pipeline: Greeting/Capability] org=%s kind=%s docs=%s latency_ms=%s", org_id, conv_kind, len(doc_names), latency_ms)
+        return {
+            "organization_name": org_name,
+            "status": "answered",
+            "grounded": True,
+            "answer": answer_text,
+            "citations": [],
+            "pipeline_trace": pipeline_trace,
+        }
 
     try:
         query_plan = await contextualize_and_split_query(question, history or [])

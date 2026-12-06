@@ -462,3 +462,59 @@ def test_request_id_header_and_structured_logging(client, caplog):
         "[Retrieval Phase 0: Merge & Deduplicate]",
     ):
         assert expected_phase in messages, f"Missing retrieval phase log: {expected_phase}"
+
+
+def test_greetings_capability_multiline_split_and_probation_false(client):
+    from app.services.llm_provider import _split_compound_question
+    from app.services.system1_engine import _evaluate_numeric_or_attribute_rule
+    from app.services.llm_provider import DecisionTask
+    from app.services.retrieval import RetrievedChunk
+
+    _, h_ast, _, _ = _get_seeded_tokens(client)
+
+    # 1. Greeting and capability prompts respond warmly with tenant's own PDFs and avoid unable_to_answer
+    hi_resp = client.post("/api/ask", json={"token": h_ast, "question": "hi,"})
+    assert hi_resp.status_code == 200
+    hi_data = hi_resp.json()
+    assert hi_data["status"] == "answered"
+    assert "Horizon University" in hi_data["answer"]
+    assert "Scholarship_Rules.pdf" in hi_data["answer"]
+    assert "Employee_Leave_Policy.pdf" not in hi_data["answer"]
+
+    cap_resp = client.post("/api/ask", json={"token": h_ast, "question": "what you can do for me"})
+    assert cap_resp.status_code == 200
+    assert cap_resp.json()["pipeline_trace"]["question_type"] == "conversational_meta"
+
+    # 2. Multi-line prompt without '?' splits cleanly into sub-queries
+    subs = _split_compound_question("give me benefits for me\ngive me cons for me")
+    assert len(subs) == 2
+
+    # 3. Literal out-of-scope prompt still refuses cleanly
+    oos_resp = client.post("/api/ask", json={"token": h_ast, "question": "out of scope question"})
+    assert oos_resp.status_code == 200
+    assert oos_resp.json()["grounded"] is False
+    assert oos_resp.json()["status"] == "unable_to_answer"
+
+    # 4. in_probation=False passes probation eligibility rule cleanly
+    chunk = RetrievedChunk(
+        chunk_id="c1",
+        doc_id=1,
+        org_id=1,
+        filename="Employee_Leave_Policy.pdf",
+        page_number=1,
+        chunk_index=0,
+        content="Employees must complete 90-day onboarding probation before taking paid vacation leave.",
+        keyword_score=0.7,
+        vector_score=0.5,
+        combined_score=0.6,
+    )
+    prob_task = DecisionTask(
+        id="d_prob",
+        decision_type="boolean",
+        role="disqualifier",
+        prompt="Is an employee eligible under the probation rule?",
+        fact_key="in_probation",
+        fact_value=False,
+    )
+    res_false = _evaluate_numeric_or_attribute_rule(prob_task, [(chunk.content, chunk.citation)], {"in_probation": False})
+    assert res_false is not None and res_false["value"] is True

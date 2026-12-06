@@ -347,7 +347,12 @@ def _split_compound_question(standalone: str) -> List[str]:
     if len(q_parts) >= 2:
         return q_parts[:3]
 
-    # 2. Coordinated independent questions joined by " and " (avoid splitting condition lists after "if")
+    # 2. Distinct non-empty lines (e.g., multi-line prompts without question marks)
+    lines = [ln.strip() for ln in text.splitlines() if len(tokenize(ln)) >= 2]
+    if len(lines) >= 2:
+        return lines[:3]
+
+    # 3. Coordinated independent questions joined by " and " (avoid splitting condition lists after "if")
     low = text.lower()
     if " if " not in low and " compare " not in low and " difference between " not in low:
         m = re.match(
@@ -459,7 +464,10 @@ async def contextualize_and_split_query(question: str, history: List[Dict[str, s
         return local_plan
 
     hist_text = "\n".join(f"{t['role'].upper()}: {t['content'][:400]}" for t in history[-6:])
-    user_prompt = f"Conversation History:\n{hist_text or '(none)'}\n\nLatest Question:\n{question}"
+    user_prompt = (
+        f"<history>\n{hist_text or '(none)'}\n</history>\n\n"
+        f"<question>\n{question}\n</question>"
+    )
     try:
         if provider == "openai":
             data = await _call_openai_json(CONTEXTUALIZE_SYSTEM_PROMPT, user_prompt)
@@ -708,7 +716,7 @@ async def understand_and_decompose(
     if provider == "local_fallback":
         return _local_decompose(question, chunks, override_facts=override_facts)
 
-    context_preview = "\n\n".join(f"[{c.citation}] {c.content[:500]}" for c in chunks[:5])
+    context_preview = "\n\n".join(f"[{c.citation}] {c.content[:900]}" for c in chunks[:6])
     user_prompt = (
         f"<question>\n{question}\n</question>\n\n"
         f"<excerpts>\n{context_preview}\n</excerpts>"
@@ -745,8 +753,14 @@ async def understand_and_decompose(
         if not tasks:
             raise RuntimeError(f"LLM provider '{provider}' returned no structured decision tasks.")
 
+        raw_llm_facts = data.get("extracted_facts")
+        clean_llm_facts = (
+            {k: v for k, v in raw_llm_facts.items() if v is not None}
+            if isinstance(raw_llm_facts, dict)
+            else {}
+        )
         merged = dict(override_facts or {})
-        merged.update(dict(data.get("extracted_facts") or _extract_facts_locally(question)))
+        merged.update(clean_llm_facts or _extract_facts_locally(question))
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         logger.debug(
             "LLM Stage 1 decompose provider=%s question_type=%s tasks=%s latency_ms=%s",
