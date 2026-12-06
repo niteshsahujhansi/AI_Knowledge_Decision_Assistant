@@ -23,6 +23,7 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
   const [tokenError, setTokenError] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [welcomeMsg, setWelcomeMsg] = useState("");
+  const [docFilenames, setDocFilenames] = useState<string[]>([]);
   const [question, setQuestion] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -42,13 +43,19 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
       return;
     }
 
-    apiFetch<{ organization_name: string; active: boolean; welcome_message: string }>(
+    apiFetch<{
+      organization_name: string;
+      active: boolean;
+      document_filenames?: string[];
+      welcome_message: string;
+    }>(
       `/api/assistant/public/${encodeURIComponent(token)}`
     )
       .then((meta) => {
         setOrgName(`${meta.organization_name} Assistant`);
         setStatusLabel("Verified Tenant");
         setStatusBad(false);
+        setDocFilenames(meta.document_filenames || []);
         setWelcomeMsg(meta.welcome_message);
         setMessages([
           {
@@ -96,11 +103,21 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
         ["Out-of-scope check", "What is NovaCloud's 401k employer matching percentage?"],
       ]
     : [
+        ["What can you help with?", "What can you do for me?"],
         [
-          "Multi-condition example",
-          "Am I eligible for the merit scholarship if I am a 2nd-year student with a 3.8 GPA and I already have a sports scholarship?",
+          docFilenames[0] ? `Summary: ${docFilenames[0]}` : "Key policies summary",
+          docFilenames[0]
+            ? `Summarize the key rules and requirements in ${docFilenames[0]}.`
+            : "Summarize the key policies and rules in your uploaded documents.",
         ],
-        ["Out-of-scope check", "What is the campus parking permit fee for electric motorcycles?"],
+        [
+          "Eligibility & limits",
+          "What eligibility requirements, limits, or approval steps apply?",
+        ],
+        [
+          "Out-of-scope check",
+          "What is this organization's office Wi-Fi password or parking fee?",
+        ],
       ];
 
   async function submitQuestion() {

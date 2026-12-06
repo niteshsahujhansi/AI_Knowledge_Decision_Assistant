@@ -12,13 +12,13 @@ from reportlab.lib.pagesizes import LETTER
 from reportlab.pdfgen import canvas
 from sqlalchemy import func, select
 
-from app.core.config import REPO_ROOT
+from app.core.config import REPO_ROOT, settings
 from app.core.security import generate_assistant_token, hash_password
 from app.db.models import Assistant, Document, Organization
 from app.db.qdrant_store import upsert_chunk_vectors
 from app.db.session import db_session
 from app.services.pdf_processor import validate_and_process_pdf
-from app.services.retrieval import build_sparse_vector, compute_embeddings_sync
+from app.services.retrieval import build_sparse_vector, compute_embeddings, compute_embeddings_sync
 
 
 SAMPLE_DIR = REPO_ROOT / "sample_data"
@@ -357,6 +357,54 @@ def generate_sample_files() -> Dict[str, List[Path]]:
     return created
 
 
+_DEMO_ORGS = [
+    ("horizon", "Horizon University Financial Aid", "admin@horizon.edu", "HorizonDemo123!"),
+    ("novacloud", "NovaCloud Systems HR", "hr@novacloud.io", "NovaCloudDemo123!"),
+]
+
+
+def _persist_seeded_org_doc(
+    db,
+    org_id: int,
+    processed,
+    embeddings: List[List[float]],
+) -> None:
+    vector_dim = len(embeddings[0]) if embeddings else 384
+    doc = Document(
+        org_id=org_id,
+        filename=processed.filename,
+        storage_path=processed.storage_path,
+        file_size_bytes=processed.file_size_bytes,
+        page_count=processed.page_count,
+        chunk_count=len(processed.chunks),
+        vector_dim=vector_dim,
+        status="ready",
+    )
+    db.add(doc)
+    db.flush()
+
+    qdrant_records = []
+    for chunk, emb in zip(processed.chunks, embeddings):
+        s_idx, s_val = build_sparse_vector(chunk.content)
+        qdrant_records.append(
+            {
+                "page_number": chunk.page_number,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+                "dense_vector": emb,
+                "sparse_indices": s_idx,
+                "sparse_values": s_val,
+            }
+        )
+
+    upsert_chunk_vectors(
+        org_id=org_id,
+        doc_id=doc.id,
+        filename=processed.filename,
+        records=qdrant_records,
+    )
+
+
 def seed_demo_data() -> Dict[str, Any]:
     pdf_map = generate_sample_files()
 
@@ -366,13 +414,8 @@ def seed_demo_data() -> Dict[str, Any]:
             logger.info("Skipping demo seeding: %s organization(s) already exist.", count)
             return {"seeded": False, "reason": "Database already contains organizations."}
 
-        orgs_to_seed = [
-            ("horizon", "Horizon University Financial Aid", "admin@horizon.edu", "HorizonDemo123!"),
-            ("novacloud", "NovaCloud Systems HR", "hr@novacloud.io", "NovaCloudDemo123!"),
-        ]
-
         seeded_info: List[Dict[str, Any]] = []
-        for key, name, email, password in orgs_to_seed:
+        for key, name, email, password in _DEMO_ORGS:
             org = Organization(name=name, email=email, password_hash=hash_password(password))
             db.add(org)
             db.flush()
@@ -382,52 +425,67 @@ def seed_demo_data() -> Dict[str, Any]:
 
             doc_count = 0
             for pdf_path in pdf_map[key]:
-                raw_bytes = pdf_path.read_bytes()
                 processed = validate_and_process_pdf(
                     org_id=org.id,
-                    raw_bytes=raw_bytes,
+                    raw_bytes=pdf_path.read_bytes(),
                     original_filename=pdf_path.name,
                     existing_doc_count=doc_count,
                 )
                 embeddings = compute_embeddings_sync([c.content for c in processed.chunks])
-                vector_dim = len(embeddings[0]) if embeddings else 384
-
-                doc = Document(
-                    org_id=org.id,
-                    filename=processed.filename,
-                    storage_path=processed.storage_path,
-                    file_size_bytes=processed.file_size_bytes,
-                    page_count=processed.page_count,
-                    chunk_count=len(processed.chunks),
-                    vector_dim=vector_dim,
-                    status="ready",
-                )
-                db.add(doc)
-                db.flush()
-
-                qdrant_records = []
-                for chunk, emb in zip(processed.chunks, embeddings):
-                    s_idx, s_val = build_sparse_vector(chunk.content)
-                    qdrant_records.append(
-                        {
-                            "page_number": chunk.page_number,
-                            "chunk_index": chunk.chunk_index,
-                            "content": chunk.content,
-                            "dense_vector": emb,
-                            "sparse_indices": s_idx,
-                            "sparse_values": s_val,
-                        }
-                    )
-
-                upsert_chunk_vectors(
-                    org_id=org.id,
-                    doc_id=doc.id,
-                    filename=processed.filename,
-                    records=qdrant_records,
-                )
+                _persist_seeded_org_doc(db, org.id, processed, embeddings)
                 doc_count += 1
 
             seeded_info.append({"org_id": org.id, "name": name, "email": email, "documents": doc_count})
 
     logger.info("Seeded %s demo organizations cleanly.", len(seeded_info))
+    return {"seeded": True, "organizations": seeded_info}
+
+
+async def seed_demo_data_async() -> Dict[str, Any]:
+    """Seed demo orgs using active semantic embeddings (Gemini/OpenAI) when configured, else local hashes."""
+    pdf_map = generate_sample_files()
+
+    with db_session() as db:
+        count = db.execute(select(func.count(Organization.id))).scalar_one()
+        if count > 0:
+            logger.info("Skipping demo seeding: %s organization(s) already exist.", count)
+            return {"seeded": False, "reason": "Database already contains organizations."}
+
+        provider = settings.resolved_llm_provider()
+        use_semantic = provider in ("openai", "gemini") and (
+            bool(settings.openai_api_key.strip()) if provider == "openai" else bool(settings.gemini_api_key.strip())
+        )
+
+        seeded_info: List[Dict[str, Any]] = []
+        for key, name, email, password in _DEMO_ORGS:
+            org = Organization(name=name, email=email, password_hash=hash_password(password))
+            db.add(org)
+            db.flush()
+
+            db.add(Assistant(org_id=org.id, token=generate_assistant_token(), is_active=True))
+            db.flush()
+
+            doc_count = 0
+            for pdf_path in pdf_map[key]:
+                processed = validate_and_process_pdf(
+                    org_id=org.id,
+                    raw_bytes=pdf_path.read_bytes(),
+                    original_filename=pdf_path.name,
+                    existing_doc_count=doc_count,
+                )
+                texts = [c.content for c in processed.chunks]
+                if use_semantic:
+                    try:
+                        embeddings = await compute_embeddings(texts)
+                    except Exception as exc:
+                        logger.warning("Async demo seeding embedding call failed (%s); using local hash embeddings for demo PDF %r.", exc, pdf_path.name)
+                        embeddings = compute_embeddings_sync(texts)
+                else:
+                    embeddings = compute_embeddings_sync(texts)
+                _persist_seeded_org_doc(db, org.id, processed, embeddings)
+                doc_count += 1
+
+            seeded_info.append({"org_id": org.id, "name": name, "email": email, "documents": doc_count})
+
+    logger.info("Seeded %s demo organizations cleanly (semantic_embeddings=%s).", len(seeded_info), use_semantic)
     return {"seeded": True, "organizations": seeded_info}

@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     chunk_overlap_chars: int = 150
     top_k_chunks: int = 6
     grounding_min_relevance: float = 0.24
+    grounding_min_relevance_semantic: float = 0.32
 
     # Demo seeding & logging
     auto_seed_demo: bool = True

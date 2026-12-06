@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Dict
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_org
 from app.core.config import settings
 from app.core.security import generate_assistant_token
-from app.db.models import Assistant, Organization
+from app.db.models import Assistant, Document, Organization
 from app.db.session import get_db
 from app.services.pipeline import resolve_assistant_by_token
 
@@ -21,8 +22,24 @@ router = APIRouter(prefix="/api/assistant", tags=["assistant"])
 logger = logging.getLogger("akda.assistant")
 
 
+def _resolve_frontend_base_url(request: Request) -> str:
+    xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if xf_host and not xf_host.startswith("testserver"):
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip() or "https"
+        return f"{xf_proto}://{xf_host}".rstrip("/")
+
+    for hdr in ("origin", "referer"):
+        raw = (request.headers.get(hdr) or "").strip()
+        if raw:
+            parsed = urlparse(raw)
+            if parsed.scheme and parsed.netloc and parsed.netloc != "testserver":
+                return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+
+    return settings.app_base_url.rstrip("/")
+
+
 def _build_assistant_bundle(request: Request, token: str) -> Dict[str, Any]:
-    frontend_base = settings.app_base_url.rstrip("/")
+    frontend_base = _resolve_frontend_base_url(request)
     assistant_url = f"{frontend_base}/assistant/{token}"
     embed_iframe = (
         f'<iframe\n'
@@ -100,9 +117,15 @@ def regenerate_assistant_token(
 @router.get("/public/{token}")
 def get_public_assistant_metadata(token: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
     assistant, org = resolve_assistant_by_token(db, token)
+    doc_filenames = list(
+        db.execute(
+            select(Document.filename).where(Document.org_id == org.id).order_by(Document.id.asc())
+        ).scalars().all()
+    )
     return {
         "organization_name": org.name,
         "active": assistant.is_active,
+        "document_filenames": doc_filenames,
         "welcome_message": (
             f"Hello! Ask me anything about {org.name} policies, eligibility rules, or procedures."
         ),

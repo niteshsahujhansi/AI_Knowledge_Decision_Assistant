@@ -35,6 +35,7 @@ export interface AssistantBundle {
 export interface UsageSummary {
   questions_asked: number;
   questions_answered: number;
+  conversational?: number;
   unable_to_answer: number;
   errors: number;
   avg_latency_ms: number;

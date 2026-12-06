@@ -7,11 +7,15 @@ async function proxy(request: NextRequest, context: { params: Promise<{ path: st
   const targetUrl = `${BACKEND_URL}/api/${path.join("/")}${request.nextUrl.search}`;
 
   const headers = new Headers();
-  const forwardHeaders = ["authorization", "content-type", "cookie", "accept", "x-request-id"];
+  const forwardHeaders = ["authorization", "content-type", "cookie", "accept", "x-request-id", "origin"];
   for (const key of forwardHeaders) {
     const val = request.headers.get(key);
     if (val) headers.set(key, val);
   }
+  const forwardedHost = request.headers.get("x-forwarded-host") || request.headers.get("host") || request.nextUrl.host;
+  const forwardedProto = request.headers.get("x-forwarded-proto") || request.nextUrl.protocol.replace(":", "");
+  if (forwardedHost) headers.set("x-forwarded-host", forwardedHost);
+  if (forwardedProto) headers.set("x-forwarded-proto", forwardedProto);
 
   const init: RequestInit = {
     method: request.method,

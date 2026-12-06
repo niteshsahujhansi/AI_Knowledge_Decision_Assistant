@@ -434,6 +434,8 @@ export function DashboardView({ org, onAnnounce }: DashboardViewProps) {
                         className={`badge ${
                           log.status === "answered"
                             ? "badge-success"
+                            : log.status === "conversational"
+                            ? "badge-neutral"
                             : log.status === "unable_to_answer"
                             ? "badge-warning"
                             : "badge-danger"

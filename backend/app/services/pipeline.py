@@ -50,19 +50,60 @@ def resolve_assistant_by_token(db: Session, token: str) -> tuple[Assistant, Orga
     return row[0], row[1]
 
 
+_NEGATIVE_OPTION_MARKERS = (
+    "ineligible",
+    "not ",
+    "denied",
+    "disqualified",
+    "rejected",
+    "prohibited",
+    "excluded",
+    "unapproved",
+    "fail",
+)
+_REVIEW_OPTION_MARKERS = ("review", "manual", "conditional", "exception", "insufficient")
+
+
+def _pick_option_by_polarity(dist: Dict[str, float], want_negative: bool) -> str | None:
+    if not dist:
+        return None
+    if want_negative:
+        neg = {k: v for k, v in dist.items() if any(m in k.lower() for m in _NEGATIVE_OPTION_MARKERS)}
+        if neg:
+            return max(neg, key=lambda k: neg[k])
+        return None
+    unconditional_pos = {
+        k: v
+        for k, v in dist.items()
+        if not any(m in k.lower() for m in _NEGATIVE_OPTION_MARKERS + _REVIEW_OPTION_MARKERS)
+    }
+    if unconditional_pos:
+        return max(unconditional_pos, key=lambda k: unconditional_pos[k])
+    pos = {k: v for k, v in dist.items() if not any(m in k.lower() for m in _NEGATIVE_OPTION_MARKERS)}
+    return max(pos, key=lambda k: pos[k]) if pos else None
+
+
 def _combine_decisions(
     chunks: List[RetrievedChunk],
     system1_results: List[Dict[str, Any]],
     question_type: str,
 ) -> Dict[str, Any]:
     max_retrieval = chunks[0].combined_score if chunks else 0.0
+    is_semantic_dim = bool(chunks) and chunks[0].vector_dim != 384
+    min_relevance = (
+        settings.grounding_min_relevance_semantic
+        if is_semantic_dim
+        else settings.grounding_min_relevance
+    )
     score_tasks = (
         [r for r in system1_results if r["decision_type"] == "score" and r["role"] == "evidence_support"]
         or [r for r in system1_results if r["decision_type"] == "score"]
     )
     evidence_score = float(score_tasks[0]["value"]) if score_tasks else 1.0
 
-    grounded = bool(chunks) and (max_retrieval >= settings.grounding_min_relevance) and (evidence_score >= 1.7)
+    grounded = bool(chunks) and (max_retrieval >= min_relevance) and (evidence_score >= 1.7)
+    if is_semantic_dim and chunks:
+        grounded = grounded and (chunks[0].keyword_score >= 0.05 or chunks[0].vector_score >= 0.55)
     if question_type == "out_of_scope":
         grounded = False
 
@@ -87,9 +128,10 @@ def _combine_decisions(
             verdict = f"Not Eligible / {failed_count} of {len(bool_tasks)} condition(s) not met"
             if choice_tasks:
                 dist = choice_tasks[0].get("distribution", {})
-                neg_opts = {k: v for k, v in dist.items() if "ineligible" in k.lower() or "not " in k.lower()}
-                if neg_opts:
-                    best = max(neg_opts, key=lambda k: neg_opts[k])
+                best = _pick_option_by_polarity(dist, want_negative=True)
+                if best and best != choice_tasks[0].get("value"):
+                    choice_tasks[0]["original_value"] = choice_tasks[0].get("value")
+                    choice_tasks[0]["adjusted_by_combiner"] = True
                     choice_tasks[0]["value"] = best
                     choice_tasks[0]["confidence"] = max(dist[best], 0.85)
         elif low_conf_bools:
@@ -99,11 +141,12 @@ def _combine_decisions(
             verdict = f"Eligible / All {len(bool_tasks)} condition(s) satisfied"
             if choice_tasks:
                 dist = choice_tasks[0].get("distribution", {})
-                positive_opts = {k: v for k, v in dist.items() if "ineligible" not in k.lower() and "not " not in k.lower()}
-                if positive_opts:
-                    best = max(positive_opts, key=lambda k: positive_opts[k])
+                best = _pick_option_by_polarity(dist, want_negative=False)
+                if best and best != choice_tasks[0].get("value"):
+                    choice_tasks[0]["original_value"] = choice_tasks[0].get("value")
+                    choice_tasks[0]["adjusted_by_combiner"] = True
                     choice_tasks[0]["value"] = best
-                    choice_tasks[0]["confidence"] = positive_opts[best]
+                    choice_tasks[0]["confidence"] = dist[best]
 
     avg_conf = (
         round(sum(float(r.get("confidence", 0.0)) for r in system1_results) / len(system1_results), 3)
@@ -113,6 +156,7 @@ def _combine_decisions(
 
     return {
         "grounded": grounded,
+        "grounding_threshold": min_relevance,
         "max_retrieval_score": round(max_retrieval, 4),
         "evidence_support_score": evidence_score,
         "conditions_evaluated": len(bool_tasks),
@@ -281,9 +325,10 @@ async def process_visitor_question(
             )
         latency_ms = int((time.perf_counter() - start) * 1000)
         combined_meta = {
-            "grounded": True,
-            "max_retrieval_score": 1.0,
-            "evidence_support_score": 5.0,
+            "grounded": False,
+            "grounding_threshold": 0.0,
+            "max_retrieval_score": 0.0,
+            "evidence_support_score": 0.0,
             "conditions_evaluated": 0,
             "conditions_passed": 0,
             "uncertain_conditions": 0,
@@ -313,7 +358,7 @@ async def process_visitor_question(
                 org_id=org_id,
                 question=question,
                 question_type="conversational_meta",
-                status="answered",
+                status="conversational",
                 decision_summary_json=json.dumps(combined_meta),
                 citations_json="[]",
                 latency_ms=latency_ms,
@@ -323,8 +368,8 @@ async def process_visitor_question(
         logger.info("[Pipeline: Greeting/Capability] org=%s kind=%s docs=%s latency_ms=%s", org_id, conv_kind, len(doc_names), latency_ms)
         return {
             "organization_name": org_name,
-            "status": "answered",
-            "grounded": True,
+            "status": "conversational",
+            "grounded": False,
             "answer": answer_text,
             "citations": [],
             "pipeline_trace": pipeline_trace,

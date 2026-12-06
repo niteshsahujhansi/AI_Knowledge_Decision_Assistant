@@ -23,7 +23,7 @@ from app.core.config import settings
 from app.core.logging_config import request_id_var, setup_logging
 from app.db.qdrant_store import close_qdrant, get_qdrant_client
 from app.db.session import init_db
-from app.services.seed import seed_demo_data
+from app.services.seed import seed_demo_data_async
 
 
 setup_logging(level=settings.log_level, fmt=settings.log_format)
@@ -41,7 +41,7 @@ async def lifespan(_: FastAPI):
     init_db()
     get_qdrant_client()
     if settings.auto_seed_demo:
-        seed_demo_data()
+        await seed_demo_data_async()
     yield
     close_qdrant()
     logger.info("Shutdown complete.")

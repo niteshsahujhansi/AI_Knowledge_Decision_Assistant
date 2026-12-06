@@ -251,6 +251,67 @@ def _evaluate_numeric_or_attribute_rule(
                     "citation": cit,
                 }
 
+    # Generic numeric comparator fallback for arbitrary uploaded PDFs and fact keys
+    if isinstance(fval, (int, float)) and not isinstance(fval, bool):
+        user_num = float(fval)
+        key_tokens = set(tokenize(fkey.replace("_", " ")) + tokenize(task.prompt))
+        best_candidate: tuple[int, str, str, float, str] | None = None
+        for sent, cit in sentences:
+            sl = sent.lower()
+            s_tokens = set(tokenize(sl))
+            overlap = len(key_tokens & s_tokens)
+            if overlap == 0:
+                continue
+            m_min = re.search(
+                r"(?:at least|minimum(?:\s+of)?|min(?:imum)?|>=?)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)",
+                sl,
+            )
+            m_max = re.search(
+                r"(?:at most|maximum(?:\s+of)?|max(?:imum)?|up to|no more than|<=|not exceed|cap(?:\s+of)?|within)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)",
+                sl,
+            )
+            m_gt = re.search(r"(?:over|above|more than|greater than|>)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)", sl)
+            m_lt = re.search(r"(?:under|below|less than|<)\s*\$?\s*([0-9]+(?:\.[0-9]+)?)", sl)
+
+            op: str | None = None
+            thresh: float | None = None
+            if m_min:
+                op, thresh = ">=", float(m_min.group(1))
+            elif m_max:
+                op, thresh = "<=", float(m_max.group(1))
+            elif m_gt:
+                op, thresh = ">", float(m_gt.group(1))
+            elif m_lt:
+                op, thresh = "<", float(m_lt.group(1))
+
+            if op is not None and thresh is not None:
+                if best_candidate is None or overlap > best_candidate[0]:
+                    best_candidate = (overlap, sent, cit, thresh, op)
+
+        if best_candidate is not None:
+            _, sent, cit, thresh, op = best_candidate
+            if op == ">=":
+                passed = user_num >= thresh
+                delta = user_num - thresh
+            elif op == "<=":
+                passed = user_num <= thresh
+                delta = thresh - user_num
+            elif op == ">":
+                passed = user_num > thresh
+                delta = user_num - thresh
+            else:
+                passed = user_num < thresh
+                delta = thresh - user_num
+            scale = max(1.0, abs(thresh) * 0.15)
+            prob = _sigmoid((delta / scale) * 2.0 + (1.2 if passed else -1.2))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"{fkey}={user_num} vs policy {op} {thresh}: \"{sent}\"",
+                "citation": cit,
+            }
+
     return None
 
 

@@ -45,6 +45,7 @@ class RetrievedChunk:
     keyword_score: float
     vector_score: float
     combined_score: float
+    vector_dim: int = LOCAL_EMBED_DIM
 
     @property
     def citation(self) -> str:
@@ -359,6 +360,7 @@ async def retrieve_org_chunks(
                 keyword_score=round(kw_score, 4),
                 vector_score=round(v_score, 4),
                 combined_score=round(combined, 4),
+                vector_dim=int(cand["_dim"]),
             )
         )
 

@@ -470,20 +470,27 @@ def test_greetings_capability_multiline_split_and_probation_false(client):
     from app.services.llm_provider import DecisionTask
     from app.services.retrieval import RetrievedChunk
 
-    _, h_ast, _, _ = _get_seeded_tokens(client)
+    h_login, h_ast, _, _ = _get_seeded_tokens(client)
 
-    # 1. Greeting and capability prompts respond warmly with tenant's own PDFs and avoid unable_to_answer
+    # 1. Greeting and capability prompts return status='conversational' without inflating answered/unable_to_answer
     hi_resp = client.post("/api/ask", json={"token": h_ast, "question": "hi,"})
     assert hi_resp.status_code == 200
     hi_data = hi_resp.json()
-    assert hi_data["status"] == "answered"
+    assert hi_data["status"] == "conversational"
+    assert hi_data["grounded"] is False
+    assert hi_data["pipeline_trace"]["combined_result"]["evidence_support_score"] == 0.0
     assert "Horizon University" in hi_data["answer"]
     assert "Scholarship_Rules.pdf" in hi_data["answer"]
     assert "Employee_Leave_Policy.pdf" not in hi_data["answer"]
 
     cap_resp = client.post("/api/ask", json={"token": h_ast, "question": "what you can do for me"})
     assert cap_resp.status_code == 200
+    assert cap_resp.json()["status"] == "conversational"
     assert cap_resp.json()["pipeline_trace"]["question_type"] == "conversational_meta"
+
+    usage = client.get("/api/usage", headers={"Authorization": f"Bearer {h_login['access_token']}"}).json()
+    assert usage["summary"]["questions_answered"] == 0
+    assert usage["summary"]["conversational"] == 2
 
     # 2. Multi-line prompt without '?' splits cleanly into sub-queries
     subs = _split_compound_question("give me benefits for me\ngive me cons for me")
@@ -518,3 +525,89 @@ def test_greetings_capability_multiline_split_and_probation_false(client):
     )
     res_false = _evaluate_numeric_or_attribute_rule(prob_task, [(chunk.content, chunk.citation)], {"in_probation": False})
     assert res_false is not None and res_false["value"] is True
+
+
+def test_review_fixes_semantic_cutoff_generic_numeric_choice_polarity_and_public_url(client):
+    from app.services.llm_provider import DecisionTask
+    from app.services.pipeline import _combine_decisions
+    from app.services.retrieval import RetrievedChunk
+    from app.services.system1_engine import _evaluate_numeric_or_attribute_rule
+
+    # 1. Semantic-dim chunks (e.g. 3072-dim Gemini) enforce semantic grounding cutoff (>= 0.32 + keyword/dense check)
+    sem_weak = RetrievedChunk(
+        chunk_id="s1",
+        doc_id=1,
+        org_id=1,
+        filename="Policy.pdf",
+        page_number=1,
+        chunk_index=0,
+        content="Unrelated paragraph.",
+        keyword_score=0.0,
+        vector_score=0.45,
+        combined_score=0.26,
+        vector_dim=3072,
+    )
+    s1_score = [{"id": "d_s", "decision_type": "score", "role": "evidence_support", "value": 3.5, "confidence": 0.8}]
+    comb_weak = _combine_decisions([sem_weak], s1_score, "direct_info")
+    assert comb_weak["grounded"] is False
+    assert comb_weak["grounding_threshold"] == 0.32
+
+    # 2. Generic numeric threshold evaluator handles arbitrary PDF rules without hardcoded fact_keys
+    budget_chunk = RetrievedChunk(
+        chunk_id="b1",
+        doc_id=1,
+        org_id=1,
+        filename="Procurement.pdf",
+        page_number=2,
+        chunk_index=0,
+        content="Equipment purchase orders require a minimum credit_score of 680 and budget up to $1500.",
+        keyword_score=0.6,
+        vector_score=0.6,
+        combined_score=0.6,
+    )
+    credit_task = DecisionTask(
+        id="d_cs",
+        decision_type="boolean",
+        role="eligibility_gate",
+        prompt="Does the applicant credit_score meet the threshold?",
+        fact_key="credit_score",
+        fact_value=710,
+    )
+    cs_res = _evaluate_numeric_or_attribute_rule(credit_task, [(budget_chunk.content, budget_chunk.citation)], {"credit_score": 710})
+    assert cs_res is not None and cs_res["value"] is True
+
+    # 3. Choice polarity handles arbitrary negative labels (Denied / Approved) and tracks combiner adjustment
+    s1_choice = [
+        {"id": "d_s", "decision_type": "score", "role": "evidence_support", "value": 4.0, "confidence": 0.9},
+        {"id": "d_b", "decision_type": "boolean", "role": "eligibility_gate", "value": False, "confidence": 0.9},
+        {
+            "id": "d_c",
+            "decision_type": "choice",
+            "role": "policy_tier",
+            "value": "Approved",
+            "confidence": 0.6,
+            "distribution": {"Approved": 0.6, "Denied": 0.4},
+        },
+    ]
+    comb_choice = _combine_decisions([budget_chunk], s1_choice, "multi_condition_decision")
+    assert s1_choice[2]["value"] == "Denied"
+    assert s1_choice[2]["original_value"] == "Approved"
+    assert s1_choice[2]["adjusted_by_combiner"] is True
+    assert comb_choice["all_conditions_met"] is False
+
+    # 4. Assistant bundle derives public URL from forwarded headers + /public/{token} exposes tenant filenames
+    h_login, h_ast, _, _ = _get_seeded_tokens(client)
+    ast_res = client.get(
+        "/api/assistant",
+        headers={
+            "Authorization": f"Bearer {h_login['access_token']}",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "assist.horizon.edu",
+        },
+    )
+    assert ast_res.status_code == 200
+    assert ast_res.json()["assistant_url"] == f"https://assist.horizon.edu/assistant/{h_ast}"
+
+    pub_res = client.get(f"/api/assistant/public/{h_ast}")
+    assert pub_res.status_code == 200
+    assert "Scholarship_Rules.pdf" in pub_res.json()["document_filenames"]
