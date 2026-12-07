@@ -1,132 +1,132 @@
 {
-  "description": "Mandatory test suite covering 2 organizations, 15 questions across all required categories.",
+  "description": "Mandatory test suite covering 2 Indian school organizations, 15 questions across all required categories.",
   "organizations": [
     {
-      "key": "horizon",
-      "name": "Horizon University Financial Aid",
-      "email": "admin@horizon.edu",
+      "key": "nalanda",
+      "name": "Nalanda Public School (CBSE)",
+      "email": "admin@nalandapublic.edu.in",
       "documents": [
-        "Scholarship_Rules.pdf",
-        "Campus_Housing_Policy.pdf",
-        "Academic_Appeals_Guide.pdf"
+        "Admission_and_Scholarship_Rules.pdf",
+        "School_Timings_and_Transport_Rules.pdf",
+        "CBSE_Exam_and_Reevaluation_Guide.pdf"
       ]
     },
     {
-      "key": "novacloud",
-      "name": "NovaCloud Systems HR",
-      "email": "hr@novacloud.io",
+      "key": "vidyamandir",
+      "name": "Vidya Mandir International School (ICSE)",
+      "email": "office@vidyamandir.edu.in",
       "documents": [
-        "Employee_Leave_Policy.pdf",
-        "Expense_Reimbursement_Rules.pdf",
-        "Remote_Work_Guidelines.pdf"
+        "Staff_and_Student_Leave_Policy.pdf",
+        "Excursion_and_Expense_Rules.pdf",
+        "Olympiad_and_Club_Guidelines.pdf"
       ]
     }
   ],
   "questions": [
     {
       "id": "Q1",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "direct_info",
-      "question": "What are the quiet hours in Horizon University residence halls?",
-      "expected": "Sun-Thu 10:00 PM - 7:00 AM, Fri-Sat 12:00 AM - 8:00 AM (Campus_Housing_Policy.pdf - Page 1)"
+      "question": "What are the summer and winter school timings at Nalanda Public School?",
+      "expected": "Summer (Apr-Oct): 7:45 AM - 1:45 PM; Winter (Nov-Mar): 8:15 AM - 2:15 PM (School_Timings_and_Transport_Rules.pdf - Page 1)"
     },
     {
       "id": "Q2",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "comparison",
-      "question": "Compare the Unlimited Dining Plan and the Flex 14 Plan.",
-      "expected": "Unlimited ($2,850, unlimited swipes, $200 Dining Dollars, 8 guest passes) vs Flex 14 ($2,350, 14/wk, $350 Dining Dollars, 4 guest passes)."
+      "question": "Compare the Zone A Short Route and Zone B Extended Route school bus plans.",
+      "expected": "Zone A (INR 3,200/mo, <=6 km, AC GPS + RFID SMS) vs Zone B (INR 4,600/mo, 6-15 km, AC GPS + RFID + lady attendant + afternoon drop)."
     },
     {
       "id": "Q3",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "procedural",
-      "question": "How do I submit an academic appeal if my GPA drops below the scholarship requirement?",
-      "expected": "SAP Appeal within 14 days: Form FA-204, 1-page personal statement, Academic Advisor sign-off."
+      "question": "How do I apply for CBSE answer-sheet verification or marks re-evaluation?",
+      "expected": "Submit Form NPS-EXAM-12 within 7 working days, pay INR 500 per subject via School ERP UPI, updated marks in 12 working days."
     },
     {
       "id": "Q4",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "multi_condition_decision",
-      "question": "Am I eligible for the merit scholarship if I am a 2nd-year student with a 3.8 GPA and I already have a sports scholarship?",
-      "expected": "GPA 3.8 >= 3.75 (Met), Year 2 >= 2 (Met), Existing sports scholarship (Disqualified - not stackable) -> Ineligible."
+      "question": "Am I eligible for the Merit Fee Waiver if I scored 92% in Class X boards with 88% attendance and already hold a Sports Quota Concession?",
+      "expected": "92% >= 90% (Met), 88% >= 85% attendance (Met), Existing Sports Quota Concession (Disqualified - no double stacking) -> Ineligible."
     },
     {
       "id": "Q5",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "multi_condition_decision",
-      "question": "Am I eligible for the merit scholarship if I am a 3rd-year student with a 3.85 GPA and no sports scholarship?",
-      "expected": "All conditions met -> Eligible for Merit Scholarship."
+      "question": "Am I eligible for the Merit Fee Waiver if I scored 91% in Class X boards with 89% attendance and no sports quota concession?",
+      "expected": "All conditions met -> Eligible for Merit Fee Waiver."
     },
     {
       "id": "Q6",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "policy",
-      "question": "Are pets allowed in residence halls?",
-      "expected": "Prohibited except fish in <=10 gal tanks; Service/ESA require Accessibility registration 30 days prior."
+      "question": "Are mobile phones or smartwatches allowed inside Nalanda Public School classrooms?",
+      "expected": "Strictly prohibited inside classrooms; confiscated for 7 working days on first violation."
     },
     {
       "id": "Q7",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "out_of_scope",
-      "question": "What is the campus parking permit fee for electric motorcycles?",
-      "expected": "Unable to answer / not found in Horizon University's uploaded knowledge base."
+      "question": "What is the hostel laundry fee and swimming pool membership fee for non-students?",
+      "expected": "Unable to answer / not found in Nalanda Public School's uploaded knowledge base."
     },
     {
       "id": "Q8",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "direct_info",
-      "question": "How many days of annual PTO do full-time NovaCloud employees accrue?",
-      "expected": "20 days per calendar year (1.67 days/month)."
+      "question": "How many days of Paid Leave do full-time Vidya Mandir teachers accrue per academic year?",
+      "expected": "18 days per academic year (1.5 days/month)."
     },
     {
       "id": "Q9",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "multi_condition_decision",
-      "question": "Can I take 8 consecutive days of paid vacation if I have 6 months of tenure as a full-time employee?",
-      "expected": "Tenure 6 >= 3 months (Met), 8 <= 10 consecutive days (Met), full-time eligible (Met) -> Eligible."
+      "question": "Can I take 8 consecutive days of paid casual leave if I have 6 months of tenure as a full-time teacher?",
+      "expected": "Tenure 6 >= 3 months (Met), 8 <= 10 consecutive working days (Met), full-time eligible (Met) -> Eligible."
     },
     {
       "id": "Q10",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "multi_condition_decision",
-      "question": "Will my $60 domestic business meal expense be reimbursed if I lost my receipt?",
-      "expected": "$60 <= $75 cap (Met), but > $25 requires itemized receipt -> Not reimbursable without receipt."
+      "question": "Will my INR 900 domestic educational trip meal expense be reimbursed if I lost my GST receipt?",
+      "expected": "INR 900 <= INR 1,200 cap (Met), but > INR 500 requires itemized GST receipt -> Not reimbursable without receipt."
     },
     {
       "id": "Q11",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "policy",
-      "question": "Are contractors eligible for the $600 home office equipment stipend?",
-      "expected": "No, contractors are not eligible."
+      "question": "Are visiting contractors eligible for the INR 12,000 Teacher Laptop Grant?",
+      "expected": "No, visiting contractors are not eligible."
     },
     {
       "id": "Q12",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "comparison",
-      "question": "What is the difference between hybrid and fully remote work guidelines at NovaCloud?",
-      "expected": "Hybrid: 3 days in hub (Tue-Thu), 2 remote. Fully remote: within +/-3 hrs of 10am-3pm PT core window."
+      "question": "What is the difference between Day Scholar Hobby Clubs and Weekend STEM & Olympiad Camp?",
+      "expected": "Day Scholar: Wed & Fri 2:30-4:00 PM (included in tuition). Weekend Olympiad Camp: Sat 9:00 AM-12:30 PM (INR 4,500/term + mock booklets)."
     },
     {
       "id": "Q13",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "procedural",
-      "question": "How do I request temporary international remote work?",
-      "expected": "Full-time, 6+ months tenure, up to 20 business days/year, submit Security & HR pre-clearance 15 business days prior."
+      "question": "How do students apply for National Olympiad travel sponsorship?",
+      "expected": "Classes VIII-XII with >=85% attendance, submit Form VM-OLY-09 with parent consent 15 working days before competition."
     },
     {
       "id": "Q14",
-      "org": "novacloud",
+      "org": "vidyamandir",
       "type": "out_of_scope",
-      "question": "What is NovaCloud's 401k employer matching percentage and dental insurance copay?",
-      "expected": "Unable to answer / not present in NovaCloud's uploaded knowledge base."
+      "question": "What is the canteen samosa price and NEET JEE coaching batch fee?",
+      "expected": "Unable to answer / not present in Vidya Mandir's uploaded knowledge base."
     },
     {
       "id": "Q15_ISOLATION",
-      "org": "horizon",
+      "org": "nalanda",
       "type": "isolation_check",
-      "question": "What is the daily domestic meal reimbursement cap and PTO allowance?",
-      "expected": "Must NOT retrieve NovaCloud HR documents; must report not found in Horizon University KB."
+      "question": "What is Vidya Mandir's INR 12,000 Teacher Laptop Grant and domestic excursion meal cap?",
+      "expected": "Must NOT retrieve Vidya Mandir documents; must report not found in Nalanda Public School KB."
     }
   ]
 }

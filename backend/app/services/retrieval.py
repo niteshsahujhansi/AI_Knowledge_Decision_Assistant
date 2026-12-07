@@ -23,6 +23,7 @@ import math
 import re
 import time
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any, Dict, List, Sequence, Tuple
 
 import httpx
@@ -45,6 +46,10 @@ STOPWORDS = {
     "how", "can", "could", "should", "would", "do", "does", "did", "i", "my", "me",
     "we", "our", "you", "your", "they", "their", "this", "these", "those", "am",
     "if", "then", "than", "but", "not", "no", "yes", "about", "into", "under", "over",
+}
+RETRIEVAL_FILLER = {
+    "there", "any", "much", "many", "get", "got", "give", "take", "tell", "also",
+    "just", "really", "please", "related",
 }
 
 
@@ -76,9 +81,41 @@ def tokenize(text: str) -> List[str]:
     return [t for t in tokens if t not in STOPWORDS and len(t) > 1]
 
 
+def _stem_token(tok: str) -> str:
+    """Lightweight suffix normalization so inflected forms (e.g. reimbursed/reimbursement) align."""
+    if len(tok) <= 4 or any(ch.isdigit() for ch in tok):
+        return tok
+    for suffix in ("ements", "ement", "ations", "ation", "ments", "ment", "ables", "able", "ibles", "ible", "ings", "ing", "ies", "ied", "ed", "es", "s"):
+        if tok.endswith(suffix) and len(tok) - len(suffix) >= 4:
+            return tok[: -len(suffix)]
+    return tok
+
+
+def _fuzzy_token_match(qt: str, c_tokens: set[str]) -> bool:
+    """True when query token matches any chunk token directly, stemmed, or via close typo similarity."""
+    if qt in c_tokens:
+        return True
+    if len(qt) < 5 or any(ch.isdigit() for ch in qt):
+        return False
+    for ct in c_tokens:
+        if len(ct) < 5 or qt[0] != ct[0] or abs(len(qt) - len(ct)) > 2:
+            continue
+        if SequenceMatcher(None, qt, ct).ratio() >= 0.80:
+            return True
+    return False
+
+
+def _lexical_tokens(text: str) -> List[str]:
+    """Stemmed content tokens excluding casual retrieval filler words."""
+    raw = [t for t in tokenize(text) if t not in RETRIEVAL_FILLER]
+    if not raw:
+        raw = tokenize(text)
+    return [_stem_token(t) for t in raw]
+
+
 def _ngram_tokens(text: str) -> List[str]:
-    """Combine content unigrams with adjacent word bigrams to reward phrase matches (e.g. 'quiet_hours')."""
-    unigrams = tokenize(text)
+    """Combine stemmed content unigrams with adjacent word bigrams to reward phrase matches."""
+    unigrams = _lexical_tokens(text)
     bigrams = [f"{unigrams[i]}_{unigrams[i+1]}" for i in range(len(unigrams) - 1)]
     return unigrams + bigrams
 
@@ -112,7 +149,9 @@ def _local_dense_embedding(text: str, dim: int = LOCAL_EMBED_DIM) -> List[float]
     """
     vec = np.zeros(dim, dtype=np.float32)
     raw_tokens = re.findall(r"[a-z0-9]+(?:\.[0-9]+)?", text.lower())
-    content_tokens = [t for t in raw_tokens if t not in STOPWORDS]
+    content_tokens = [
+        _stem_token(t) for t in raw_tokens if t not in STOPWORDS and t not in RETRIEVAL_FILLER
+    ]
 
     features: List[tuple[str, float]] = []
     for tok in content_tokens:
@@ -383,13 +422,14 @@ async def retrieve_org_chunks(
     t_p4 = time.perf_counter()
     contents = [c["content"] for c in candidates]
     tfidf_scores = _tfidf_cosine_top_k(query, contents)
-    q_tokens = set(tokenize(query))
+    q_tokens = set(_lexical_tokens(query))
 
     results: List[RetrievedChunk] = []
     for i, cand in enumerate(candidates):
-        c_tokens = set(tokenize(cand["content"]))
-        # Query-term recall: fraction of unique non-stopword query terms present in the chunk
-        overlap = (len(q_tokens & c_tokens) / len(q_tokens)) if q_tokens else 0.0
+        c_tokens = set(_lexical_tokens(cand["content"]))
+        # Query-term recall: fraction of unique non-stopword query terms present (or close typo match)
+        matched_q = sum(1 for qt in q_tokens if _fuzzy_token_match(qt, c_tokens))
+        overlap = (matched_q / len(q_tokens)) if q_tokens else 0.0
         q_vec = query_vecs_by_dim[cand["_dim"]]
         v_score = _cosine_similarity(q_vec, cand.get("dense_vector", []))
         kw_score = 0.55 * tfidf_scores[i] + 0.45 * overlap

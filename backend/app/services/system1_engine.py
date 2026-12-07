@@ -43,11 +43,50 @@ def _sigmoid(x: float) -> float:
 def _split_evidence_sentences(chunks: List[RetrievedChunk]) -> List[tuple[str, str]]:
     out: List[tuple[str, str]] = []
     for c in chunks:
-        for sent in re.split(r"(?<=[.!?])\s+|\n+", c.content):
-            s = sent.strip()
+        # Collapse single line-wrap newlines from PDF layout extraction so multi-line rules stay intact
+        unwrapped = re.sub(r"(?<!\n)\n(?!\n)", " ", c.content)
+        for sent in re.split(r"(?<=[.!?])\s+|\n{2,}", unwrapped):
+            s = re.sub(r"\s+", " ", sent).strip()
             if len(s) >= 15:
                 out.append((s, c.citation))
     return out
+
+
+def _prompt_overlap(prompt_tokens: set[str], sentence: str) -> int:
+    """Count non-stopword prompt tokens appearing in `sentence` to pick topic-matched rules."""
+    if not prompt_tokens:
+        return 0
+    return len(prompt_tokens & set(tokenize(sentence)))
+
+
+def _coerce_float(val: Any) -> float | None:
+    """Safely parse numbers or formatted strings like '92%', 'INR 900', '$60'."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        m = re.search(r"-?[0-9]+(?:\.[0-9]+)?", val.replace(",", ""))
+        if m:
+            return float(m.group(0))
+    return None
+
+
+def _coerce_int(val: Any) -> int | None:
+    num = _coerce_float(val)
+    return int(round(num)) if num is not None else None
+
+
+def _coerce_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "yes", "1"}:
+            return True
+        if low in {"false", "no", "0", "none"}:
+            return False
+    return bool(val) if val is not None else None
 
 
 def _evaluate_numeric_or_attribute_rule(
@@ -59,9 +98,12 @@ def _evaluate_numeric_or_attribute_rule(
     fval = task.fact_value if task.fact_value is not None else extracted_facts.get(fkey or "")
     if not fkey or fval is None:
         return None
+    p_tokens = set(tokenize(task.prompt))
 
     if fkey == "gpa":
-        user_gpa = float(fval)
+        user_gpa = _coerce_float(fval)
+        if user_gpa is None:
+            return None
         best_match = None
         for sent, cit in sentences:
             sl = sent.lower()
@@ -86,8 +128,70 @@ def _evaluate_numeric_or_attribute_rule(
                 "citation": cit,
             }
 
+    if fkey == "board_percentage":
+        pct = _coerce_float(fval)
+        if pct is None:
+            return None
+        best_pct: tuple[int, float, str, str] | None = None
+        for sent, cit in sentences:
+            sl = sent.lower()
+            if not any(w in sl for w in ("aggregate", "marks", "board", "waiver", "stream", "score", "secure")):
+                continue
+            m = re.search(r"(?:at least|minimum(?:\s+of)?|>=?)\s*(\d+(?:\.\d+)?)\s*%", sl)
+            if m:
+                req = float(m.group(1))
+                ov = _prompt_overlap(p_tokens, sent)
+                if "full merit" in sl:
+                    ov += 1
+                if best_pct is None or ov > best_pct[0]:
+                    best_pct = (ov, req, sent, cit)
+        if best_pct is not None:
+            _, req, sent, cit = best_pct
+            passed = pct >= req
+            prob = _sigmoid(0.35 * (pct - req) + (1.4 if passed else -1.4))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"Marks {pct}% vs required {req}%: \"{sent}\"",
+                "citation": cit,
+            }
+
+    if fkey == "attendance_percentage":
+        att = _coerce_float(fval)
+        if att is None:
+            return None
+        best_att: tuple[int, float, str, str] | None = None
+        for sent, cit in sentences:
+            sl = sent.lower()
+            if "attendance" not in sl:
+                continue
+            m = re.search(r"(?:at least|minimum(?:\s+of)?|>=?)\s*(\d+(?:\.\d+)?)\s*%\s*attendance", sl)
+            if not m:
+                m = re.search(r"less than\s*(\d+(?:\.\d+)?)\s*%\s*attendance", sl)
+            if m:
+                req = float(m.group(1))
+                ov = _prompt_overlap(p_tokens, sent)
+                if "full merit" in sl or "waiver" in sl:
+                    ov += 1
+                if best_att is None or ov > best_att[0]:
+                    best_att = (ov, req, sent, cit)
+        if best_att is not None:
+            _, req, sent, cit = best_att
+            passed = att >= req
+            prob = _sigmoid(0.35 * (att - req) + (1.4 if passed else -1.4))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"Attendance {att}% vs required {req}%: \"{sent}\"",
+                "citation": cit,
+            }
+
     if fkey == "academic_year":
-        yr = int(fval)
+        yr = _coerce_int(fval)
+        if yr is None:
+            return None
         for sent, cit in sentences:
             sl = sent.lower()
             if "year" not in sl and "freshman" not in sl and "sophomore" not in sl:
@@ -117,44 +221,65 @@ def _evaluate_numeric_or_attribute_rule(
                 }
 
     if fkey == "existing_sports_scholarship":
-        has_sports = bool(fval)
+        has_sports = bool(_coerce_bool(fval))
+        best_sports: tuple[int, str, str] | None = None
         for sent, cit in sentences:
             sl = sent.lower()
-            if "sports" in sl or "athletic" in sl or "stack" in sl or "concurrent" in sl:
+            if any(w in sl for w in ("sports", "athletic", "stack", "concurrent", "concession", "government scholarship")):
                 disqualified = any(
-                    w in sl for w in ("not eligible", "ineligible", "cannot", "may not", "prohibit", "disqualif", "excluded", "no concurrent")
+                    w in sl for w in ("not eligible", "ineligible", "cannot", "may not", "prohibit", "disqualif", "excluded", "no concurrent", "no double")
                 )
                 if disqualified:
-                    passed = not has_sports
-                    prob = 0.95 if passed else 0.04
-                    return {
-                        "value": passed,
-                        "probability": prob,
-                        "confidence": max(prob, 1.0 - prob),
-                        "evidence": f"Sports scholarship stacking rule: \"{sent}\"",
-                        "citation": cit,
-                    }
+                    score = _prompt_overlap(p_tokens, sent)
+                    if any(w in sl for w in ("sports", "athletic")):
+                        score += 3
+                    if "government scholarship" in sl or "no double" in sl:
+                        score += 2
+                    if best_sports is None or score > best_sports[0]:
+                        best_sports = (score, sent, cit)
+        if best_sports is not None:
+            _, sent, cit = best_sports
+            passed = not has_sports
+            prob = 0.95 if passed else 0.04
+            return {
+                "value": passed,
+                "probability": prob,
+                "confidence": max(prob, 1.0 - prob),
+                "evidence": f"Sports concession/scholarship stacking rule: \"{sent}\"",
+                "citation": cit,
+            }
 
     if fkey == "tenure_months":
-        user_mos = int(fval)
+        user_mos = _coerce_int(fval)
+        if user_mos is None:
+            return None
+        best_tenure: tuple[int, int, str, str] | None = None
         for sent, cit in sentences:
             sl = sent.lower()
             m_mos = re.search(r"(?:at least|minimum|after|complete[d]?)\s*(\d+)\s*months?", sl)
             m_yrs = re.search(r"(?:at least|minimum|after|complete[d]?)\s*(\d+)\s*years?", sl)
             req_mos = int(m_mos.group(1)) if m_mos else (int(m_yrs.group(1)) * 12 if m_yrs else None)
             if req_mos is not None:
-                passed = user_mos >= req_mos
-                prob = _sigmoid(0.5 * (user_mos - req_mos) + (1.5 if passed else -1.5))
-                return {
-                    "value": passed,
-                    "probability": prob if passed else round(1.0 - prob, 4),
-                    "confidence": max(prob, round(1.0 - prob, 4)),
-                    "evidence": f"Tenure {user_mos} months vs required {req_mos} months: \"{sent}\"",
-                    "citation": cit,
-                }
+                ov = _prompt_overlap(p_tokens, sent)
+                if best_tenure is None or ov > best_tenure[0]:
+                    best_tenure = (ov, req_mos, sent, cit)
+        if best_tenure is not None:
+            _, req_mos, sent, cit = best_tenure
+            passed = user_mos >= req_mos
+            prob = _sigmoid(0.5 * (user_mos - req_mos) + (1.5 if passed else -1.5))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"Tenure {user_mos} months vs required {req_mos} months: \"{sent}\"",
+                "citation": cit,
+            }
 
     if fkey == "requested_days":
-        days = int(fval)
+        days = _coerce_int(fval)
+        if days is None:
+            return None
+        best_days: tuple[int, int, str, str] | None = None
         for sent, cit in sentences:
             sl = sent.lower()
             if not any(w in sl for w in ("day", "days", "leave", "pto", "consecutive")):
@@ -162,51 +287,92 @@ def _evaluate_numeric_or_attribute_rule(
             m = re.search(r"(?:up to|maximum(?:\s+of)?|max|not exceed)\s*(\d+)\s*(?:consecutive\s*)?(?:business\s*)?days?", sl)
             if m:
                 cap = int(m.group(1))
-                passed = days <= cap
-                prob = _sigmoid(0.8 * (cap - days) + (1.5 if passed else -1.5))
-                return {
-                    "value": passed,
-                    "probability": prob if passed else round(1.0 - prob, 4),
-                    "confidence": max(prob, round(1.0 - prob, 4)),
-                    "evidence": f"Requested {days} days vs limit {cap} days: \"{sent}\"",
-                    "citation": cit,
-                }
+                ov = _prompt_overlap(p_tokens, sent)
+                if best_days is None or ov > best_days[0]:
+                    best_days = (ov, cap, sent, cit)
+        if best_days is not None:
+            _, cap, sent, cit = best_days
+            passed = days <= cap
+            prob = _sigmoid(0.8 * (cap - days) + (1.5 if passed else -1.5))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"Requested {days} days vs limit {cap} days: \"{sent}\"",
+                "citation": cit,
+            }
 
     if fkey == "amount_usd":
-        amt = float(fval)
+        amt = _coerce_float(fval)
+        if amt is None:
+            return None
+        best_amt: tuple[int, float, str, str] | None = None
         for sent, cit in sentences:
             sl = sent.lower()
             m = re.search(r"(?:up to|maximum(?:\s+of)?|cap(?:\s+of)?|limit(?:\s+of)?|under)\s*\$\s*([0-9]+(?:\.[0-9]+)?)", sl)
             if m:
                 cap = float(m.group(1))
-                passed = amt <= cap
-                prob = _sigmoid(0.1 * (cap - amt) + (1.5 if passed else -1.5))
-                return {
-                    "value": passed,
-                    "probability": prob if passed else round(1.0 - prob, 4),
-                    "confidence": max(prob, round(1.0 - prob, 4)),
-                    "evidence": f"Amount ${amt:.2f} vs cap ${cap:.2f}: \"{sent}\"",
-                    "citation": cit,
-                }
+                ov = _prompt_overlap(p_tokens, sent)
+                if best_amt is None or ov > best_amt[0]:
+                    best_amt = (ov, cap, sent, cit)
+        if best_amt is not None:
+            _, cap, sent, cit = best_amt
+            passed = amt <= cap
+            prob = _sigmoid(0.1 * (cap - amt) + (1.5 if passed else -1.5))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"Amount ${amt:.2f} vs cap ${cap:.2f}: \"{sent}\"",
+                "citation": cit,
+            }
+
+    if fkey == "amount_inr":
+        amt = _coerce_float(fval)
+        if amt is None:
+            return None
+        best_inr: tuple[int, float, str, str] | None = None
+        for sent, cit in sentences:
+            sl = sent.lower()
+            m = re.search(
+                r"(?:up to|maximum(?:\s+of)?|max|cap(?:\s+of)?|limit(?:\s+of)?|under)\s*(?:a\s+maximum\s+cap\s+of\s*)?(?:inr|rs\.?|₹)\s*([0-9,]+(?:\.[0-9]+)?)",
+                sl,
+            )
+            if m:
+                cap = float(m.group(1).replace(",", ""))
+                ov = _prompt_overlap(p_tokens, sent)
+                if best_inr is None or ov > best_inr[0]:
+                    best_inr = (ov, cap, sent, cit)
+        if best_inr is not None:
+            _, cap, sent, cit = best_inr
+            passed = amt <= cap
+            prob = _sigmoid(0.01 * (cap - amt) + (1.5 if passed else -1.5))
+            return {
+                "value": passed,
+                "probability": prob if passed else round(1.0 - prob, 4),
+                "confidence": max(prob, round(1.0 - prob, 4)),
+                "evidence": f"Amount INR {amt:.0f} vs cap INR {cap:.0f}: \"{sent}\"",
+                "citation": cit,
+            }
 
     if fkey == "has_receipt":
-        has_rec = bool(fval)
+        has_rec = bool(_coerce_bool(fval))
         for sent, cit in sentences:
             sl = sent.lower()
             if "receipt" not in sl:
                 continue
-            m = re.search(r"(?:over|above|exceeding|>=?)\s*\$\s*([0-9]+(?:\.[0-9]+)?)", sl)
-            amt = extracted_facts.get("amount_usd")
+            m = re.search(r"(?:over|above|exceeding|>=?)\s*(?:\$|inr|rs\.?|₹)\s*([0-9,]+(?:\.[0-9]+)?)", sl)
+            amt = _coerce_float(extracted_facts.get("amount_usd") or extracted_facts.get("amount_inr"))
             if m and amt is not None:
-                thresh = float(m.group(1))
-                req = float(amt) > thresh
+                thresh = float(m.group(1).replace(",", ""))
+                req = amt > thresh
                 passed = has_rec or (not req)
                 prob = 0.94 if passed else 0.07
                 return {
                     "value": passed,
                     "probability": prob,
                     "confidence": max(prob, 1.0 - prob),
-                    "evidence": f"Receipt check (amount=${amt}, threshold=${thresh}): \"{sent}\"",
+                    "evidence": f"Receipt check (amount={amt}, threshold={thresh}): \"{sent}\"",
                     "citation": cit,
                 }
             if any(w in sl for w in ("required", "must submit", "mandatory")):
@@ -221,7 +387,7 @@ def _evaluate_numeric_or_attribute_rule(
                 }
 
     if fkey == "in_probation":
-        in_prob = bool(fval)
+        in_prob = bool(_coerce_bool(fval))
         for sent, cit in sentences:
             sl = sent.lower()
             if "probation" in sl:
@@ -238,24 +404,27 @@ def _evaluate_numeric_or_attribute_rule(
 
     if fkey == "employment_type":
         etype = str(fval).lower()
+        best_emp: tuple[int, bool, float, str, str] | None = None
         for sent, cit in sentences:
             sl = sent.lower()
-            if etype in sl and any(w in sl for w in ("not eligible", "ineligible", "excluded")):
-                return {
-                    "value": False,
-                    "probability": 0.06,
-                    "confidence": 0.94,
-                    "evidence": f"Employment type '{etype}': \"{sent}\"",
-                    "citation": cit,
-                }
-            if etype in sl and any(w in sl for w in ("eligible", "applies to", "covered")):
-                return {
-                    "value": True,
-                    "probability": 0.94,
-                    "confidence": 0.94,
-                    "evidence": f"Employment type '{etype}': \"{sent}\"",
-                    "citation": cit,
-                }
+            if etype not in sl:
+                continue
+            ov = _prompt_overlap(p_tokens, sent)
+            if any(w in sl for w in ("not eligible", "ineligible", "excluded")):
+                if best_emp is None or ov > best_emp[0]:
+                    best_emp = (ov, False, 0.06, sent, cit)
+            elif any(w in sl for w in ("eligible", "applies to", "covered", "accrue", "receive")):
+                if best_emp is None or ov > best_emp[0]:
+                    best_emp = (ov, True, 0.94, sent, cit)
+        if best_emp is not None:
+            _, passed, prob, sent, cit = best_emp
+            return {
+                "value": passed,
+                "probability": prob,
+                "confidence": 0.94,
+                "evidence": f"Employment type '{etype}': \"{sent}\"",
+                "citation": cit,
+            }
 
     # Generic numeric comparator fallback for arbitrary uploaded PDFs and fact keys
     if isinstance(fval, (int, float)) and not isinstance(fval, bool):

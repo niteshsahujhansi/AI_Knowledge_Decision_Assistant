@@ -2,6 +2,7 @@
 
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { apiFetch, AskResponse, ChatTurn, CitationItem } from "@/lib/api";
+import { MarkdownText } from "@/components/MarkdownText";
 
 interface ChatMessage {
   id: string;
@@ -77,34 +78,40 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
       });
   }, [token]);
 
-  const sampleQuestions = orgName.toLowerCase().includes("horizon")
+  const sampleQuestions = orgName.toLowerCase().includes("nalanda")
     ? [
         [
-          "Multi-condition: Scholarship",
-          "Am I eligible for the merit scholarship if I am a 2nd-year student with a 3.8 GPA and I already have a sports scholarship?",
+          "Multi-condition: Fee waiver",
+          "Am I eligible for the Merit Fee Waiver if I scored 92% in Class X boards with 88% attendance and already hold a Sports Quota Concession?",
         ],
         [
-          "Eligible case: 3rd-year 3.85 GPA",
-          "Am I eligible for the merit scholarship if I am a 3rd-year student with a 3.85 GPA and no sports scholarship?",
+          "Eligible case: 91% + 89% attendance",
+          "Am I eligible for the Merit Fee Waiver if I scored 91% in Class X boards with 89% attendance and no sports quota concession?",
         ],
-        ["Comparison: Meal plans", "Compare the Unlimited Dining Plan and the Flex 14 Plan."],
-        ["Out-of-scope check", "What is the campus parking permit fee for electric motorcycles?"],
+        [
+          "Comparison: School bus",
+          "Compare the Zone A Short Route and Zone B Extended Route school bus plans.",
+        ],
+        [
+          "Out-of-scope check",
+          "What is the hostel laundry fee and swimming pool membership fee for non-students?",
+        ],
       ]
-    : orgName.toLowerCase().includes("novacloud")
+    : orgName.toLowerCase().includes("vidya")
     ? [
         [
-          "Multi-condition: PTO leave",
-          "Can I take 8 consecutive days of paid vacation if I have 6 months of tenure as a full-time employee?",
+          "Multi-condition: Staff leave",
+          "Can I take 8 consecutive days of paid casual leave if I have 6 months of tenure as a full-time teacher?",
         ],
         [
-          "Multi-condition: Receipt rule",
-          "Will my $60 domestic business meal expense be reimbursed if I lost my receipt?",
+          "Multi-condition: GST receipt",
+          "Will my INR 900 domestic educational trip meal expense be reimbursed if I lost my GST receipt?",
         ],
         [
-          "Comparison: Hybrid vs Remote",
-          "What is the difference between hybrid and fully remote work guidelines at NovaCloud?",
+          "Comparison: Clubs vs Olympiad",
+          "What is the difference between Day Scholar Hobby Clubs and Weekend STEM & Olympiad Camp?",
         ],
-        ["Out-of-scope check", "What is NovaCloud's 401k employer matching percentage?"],
+        ["Out-of-scope check", "What is Vidya Mandir's NEET coaching batch fee and canteen samosa price?"],
       ]
     : [
         ["What can you help with?", "What can you do for me?"],
@@ -229,7 +236,9 @@ export function VisitorChat({ token, isEmbed = false }: VisitorChatProps) {
 
         {messages.map((m) => (
           <div key={m.id} className={`msg ${m.role === "user" ? "msg-user" : "msg-assistant"}`}>
-            <div className="msg-bubble">{m.text}</div>
+            <div className="msg-bubble">
+              {m.role === "assistant" ? <MarkdownText content={m.text} /> : m.text}
+            </div>
 
             {m.citations && m.citations.length > 0 && (
               <div className="citations-box">

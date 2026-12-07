@@ -9,11 +9,11 @@ def _get_seeded_tokens(client):
     seed_demo_data()
     h_login = client.post(
         "/api/auth/login",
-        json={"email": "admin@horizon.edu", "password": "HorizonDemo123!"},
+        json={"email": "admin@nalandapublic.edu.in", "password": "NalandaDemo123!"},
     ).json()
     n_login = client.post(
         "/api/auth/login",
-        json={"email": "hr@novacloud.io", "password": "NovaCloudDemo123!"},
+        json={"email": "office@vidyamandir.edu.in", "password": "VidyaDemo123!"},
     ).json()
 
     h_ast = client.get(
@@ -45,8 +45,8 @@ def test_multi_condition_parallel_system1_decisions_disqualified_and_eligible(cl
         json={
             "token": h_ast,
             "question": (
-                "Am I eligible for the merit scholarship if I am a 2nd-year student "
-                "with a 3.8 GPA and I already have a sports scholarship?"
+                "Am I eligible for the Merit Fee Waiver if I scored 92% in Class X boards "
+                "with 88% attendance and already hold a Sports Quota Concession?"
             ),
         },
     )
@@ -54,7 +54,7 @@ def test_multi_condition_parallel_system1_decisions_disqualified_and_eligible(cl
     data1 = resp1.json()
     assert data1["grounded"] is True
     assert data1["status"] == "answered"
-    assert any(c["filename"] == "Scholarship_Rules.pdf" for c in data1["citations"])
+    assert any(c["filename"] == "Admission_and_Scholarship_Rules.pdf" for c in data1["citations"])
 
     trace1 = data1["pipeline_trace"]
     assert trace1["question_type"] == "multi_condition_decision"
@@ -68,8 +68,8 @@ def test_multi_condition_parallel_system1_decisions_disqualified_and_eligible(cl
         json={
             "token": h_ast,
             "question": (
-                "Am I eligible for the merit scholarship if I am a 3rd-year student "
-                "with a 3.85 GPA and no sports scholarship?"
+                "Am I eligible for the Merit Fee Waiver if I scored 91% in Class X boards "
+                "with 89% attendance and no sports quota concession?"
             ),
         },
     )
@@ -82,20 +82,20 @@ def test_multi_condition_parallel_system1_decisions_disqualified_and_eligible(cl
         "/api/ask",
         json={
             "token": n_ast,
-            "question": "Will my $60 domestic business meal expense be reimbursed if I lost my receipt?",
+            "question": "Will my INR 900 domestic educational trip meal expense be reimbursed if I lost my GST receipt?",
         },
     )
     assert resp3.status_code == 200
     data3 = resp3.json()
     assert data3["grounded"] is True
     assert data3["pipeline_trace"]["combined_result"]["all_conditions_met"] is False
-    assert any(c["filename"] == "Expense_Reimbursement_Rules.pdf" for c in data3["citations"])
+    assert any(c["filename"] == "Excursion_and_Expense_Rules.pdf" for c in data3["citations"])
 
     resp4 = client.post(
         "/api/ask",
         json={
             "token": h_ast,
-            "question": "What is the campus parking permit fee for electric motorcycles?",
+            "question": "What is the hostel laundry fee and swimming pool membership fee for non-students?",
         },
     )
     assert resp4.status_code == 200
@@ -116,7 +116,7 @@ def test_multi_condition_parallel_system1_decisions_disqualified_and_eligible(cl
 def test_full_sample_test_questions_suite(client):
     _, h_ast, _, n_ast = _get_seeded_tokens(client)
     for item in TEST_QUESTIONS_DATA["questions"]:
-        token = h_ast if item["org"] == "horizon" else n_ast
+        token = h_ast if item["org"] == "nalanda" else n_ast
         resp = client.post("/api/ask", json={"token": token, "question": item["question"]})
         assert resp.status_code == 200, f"Failed {item['id']}: {resp.text}"
         data = resp.json()
@@ -133,8 +133,8 @@ def test_multi_turn_follow_up_and_no_unrelated_bleed(client):
     _, h_ast, _, _ = _get_seeded_tokens(client)
 
     q1 = (
-        "Am I eligible for the merit scholarship if I am a 2nd-year student "
-        "with a 3.8 GPA and I already have a sports scholarship?"
+        "Am I eligible for the Merit Fee Waiver if I scored 92% in Class X boards "
+        "with 88% attendance and already hold a Sports Quota Concession?"
     )
     r1 = client.post("/api/ask", json={"token": h_ast, "question": q1})
     assert r1.status_code == 200
@@ -146,12 +146,12 @@ def test_multi_turn_follow_up_and_no_unrelated_bleed(client):
         {"role": "assistant", "content": d1["answer"]},
     ]
 
-    # Follow-up overrides only sports scholarship while inheriting GPA=3.8 & Year=2
+    # Follow-up overrides only sports quota concession while inheriting board_percentage=92 & attendance=88
     r2 = client.post(
         "/api/ask",
         json={
             "token": h_ast,
-            "question": "What if I did not have a sports scholarship?",
+            "question": "What if I did not have a sports quota concession?",
             "history": history,
         },
     )
@@ -159,8 +159,8 @@ def test_multi_turn_follow_up_and_no_unrelated_bleed(client):
     d2 = r2.json()
     assert d2["grounded"] is True
     assert d2["pipeline_trace"]["is_follow_up"] is True
-    assert d2["pipeline_trace"]["extracted_facts"]["gpa"] == 3.8
-    assert d2["pipeline_trace"]["extracted_facts"]["academic_year"] == 2
+    assert d2["pipeline_trace"]["extracted_facts"]["board_percentage"] == 92.0
+    assert d2["pipeline_trace"]["extracted_facts"]["attendance_percentage"] == 88.0
     assert d2["pipeline_trace"]["extracted_facts"]["existing_sports_scholarship"] is False
     assert d2["pipeline_trace"]["combined_result"]["all_conditions_met"] is True
 
@@ -177,14 +177,14 @@ def test_multi_turn_follow_up_and_no_unrelated_bleed(client):
     d3 = r3.json()
     assert d3["grounded"] is True
     assert d3["pipeline_trace"]["is_follow_up"] is True
-    assert any(c["filename"] == "Scholarship_Rules.pdf" for c in d3["citations"])
+    assert any(c["filename"] == "Admission_and_Scholarship_Rules.pdf" for c in d3["citations"])
 
     # Unrelated out-of-scope question in the same chat must NOT bleed prior context
     r4 = client.post(
         "/api/ask",
         json={
             "token": h_ast,
-            "question": "What is the campus parking permit fee for electric motorcycles?",
+            "question": "What is the hostel laundry fee and swimming pool membership fee for non-students?",
             "history": history,
         },
     )
@@ -201,14 +201,14 @@ def test_compound_multi_question_splitting(client):
         "/api/ask",
         json={
             "token": h_ast,
-            "question": "What are the residence hall quiet hours and are pets allowed?",
+            "question": "What are the summer and winter school timings and are mobile phones allowed in classrooms?",
         },
     )
     assert resp.status_code == 200
     data = resp.json()
     assert data["grounded"] is True
     assert len(data["pipeline_trace"]["sub_queries"]) == 2
-    pages = {c["page_number"] for c in data["citations"] if c["filename"] == "Campus_Housing_Policy.pdf"}
+    pages = {c["page_number"] for c in data["citations"] if c["filename"] == "School_Timings_and_Transport_Rules.pdf"}
     assert {1, 2}.issubset(pages)
 
 
@@ -237,7 +237,7 @@ def test_explicit_providers_enforce_strict_routing_without_silent_fallback(clien
     monkeypatch.setattr(settings, "llm_provider", "gemini")
     resp_unconf = client.post(
         "/api/ask",
-        json={"token": h_ast, "question": "What are the quiet hours?"},
+        json={"token": h_ast, "question": "What are the summer and winter school timings?"},
     )
     assert resp_unconf.status_code == 503
     assert "GEMINI_API_KEY" in resp_unconf.json()["detail"]
@@ -252,7 +252,7 @@ def test_explicit_providers_enforce_strict_routing_without_silent_fallback(clien
     monkeypatch.setattr("app.services.llm_provider._call_openai_json", failing_openai)
     resp_llm_fail = client.post(
         "/api/ask",
-        json={"token": h_ast, "question": "What are the quiet hours?"},
+        json={"token": h_ast, "question": "What are the summer and winter school timings?"},
     )
     assert resp_llm_fail.status_code == 502
     assert "failed during question decomposition" in resp_llm_fail.json()["detail"]
@@ -265,7 +265,7 @@ def test_explicit_providers_enforce_strict_routing_without_silent_fallback(clien
     async def ok_gemini_json(*args, **kwargs):
         return {
             "question_type": "direct_info",
-            "intent_summary": "Check quiet hours",
+            "intent_summary": "Check school timings",
             "extracted_facts": {},
             "requires_structured_decisions": True,
             "decision_tasks": [
@@ -280,13 +280,13 @@ def test_explicit_providers_enforce_strict_routing_without_silent_fallback(clien
         }
 
     async def ok_gemini_text(*args, **kwargs):
-        return "Quiet hours run Sunday-Thursday 10 PM to 7 AM (Campus_Housing_Policy.pdf — Page 1)."
+        return "Summer timings run 7:45 AM to 1:45 PM (School_Timings_and_Transport_Rules.pdf — Page 1)."
 
     monkeypatch.setattr("app.services.llm_provider._call_gemini_json", ok_gemini_json)
     monkeypatch.setattr("app.services.llm_provider._call_gemini_text", ok_gemini_text)
     resp_mix = client.post(
         "/api/ask",
-        json={"token": h_ast, "question": "What are the quiet hours?"},
+        json={"token": h_ast, "question": "What are the summer and winter school timings?"},
     )
     assert resp_mix.status_code == 200
     assert resp_mix.json()["pipeline_trace"]["llm_understanding_provider"] == "gemini"
@@ -303,7 +303,7 @@ def test_explicit_providers_enforce_strict_routing_without_silent_fallback(clien
 
     resp_s1_fail = client.post(
         "/api/ask",
-        json={"token": h_ast, "question": "What are the quiet hours?"},
+        json={"token": h_ast, "question": "What are the summer and winter school timings?"},
     )
     assert resp_s1_fail.status_code == 502
     assert "typesafe_jev" in resp_s1_fail.json()["detail"]
@@ -311,7 +311,7 @@ def test_explicit_providers_enforce_strict_routing_without_silent_fallback(clien
     # Upstream 502/503 outages must be recorded in UsageLog errors telemetry
     h_login = client.post(
         "/api/auth/login",
-        json={"email": "admin@horizon.edu", "password": "HorizonDemo123!"},
+        json={"email": "admin@nalandapublic.edu.in", "password": "NalandaDemo123!"},
     ).json()
     usage = client.get(
         "/api/usage",
@@ -347,7 +347,7 @@ def test_laya_cloud_provider_path(client, monkeypatch):
 
     resp = client.post(
         "/api/ask",
-        json={"token": h_ast, "question": "What are the quiet hours in residence halls?"},
+        json={"token": h_ast, "question": "What are the summer and winter school timings?"},
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -447,7 +447,7 @@ def test_request_id_header_and_structured_logging(client, caplog):
         ask_resp = client.post(
             "/api/ask",
             headers={"X-Request-ID": "req-ret-phases"},
-            json={"token": h_ast, "question": "What are the quiet hours and are pets allowed?"},
+            json={"token": h_ast, "question": "What are the summer and winter school timings and are mobile phones allowed in classrooms?"},
         )
     assert ask_resp.status_code == 200
     messages = "\n".join(caplog.messages)
@@ -479,9 +479,9 @@ def test_greetings_capability_multiline_split_and_probation_false(client):
     assert hi_data["status"] == "conversational"
     assert hi_data["grounded"] is False
     assert hi_data["pipeline_trace"]["combined_result"]["evidence_support_score"] == 0.0
-    assert "Horizon University" in hi_data["answer"]
-    assert "Scholarship_Rules.pdf" in hi_data["answer"]
-    assert "Employee_Leave_Policy.pdf" not in hi_data["answer"]
+    assert "Nalanda Public School" in hi_data["answer"]
+    assert "Admission_and_Scholarship_Rules.pdf" in hi_data["answer"]
+    assert "Staff_and_Student_Leave_Policy.pdf" not in hi_data["answer"]
 
     cap_resp = client.post("/api/ask", json={"token": h_ast, "question": "what you can do for me"})
     assert cap_resp.status_code == 200
@@ -602,12 +602,118 @@ def test_review_fixes_semantic_cutoff_generic_numeric_choice_polarity_and_public
         headers={
             "Authorization": f"Bearer {h_login['access_token']}",
             "X-Forwarded-Proto": "https",
-            "X-Forwarded-Host": "assist.horizon.edu",
+            "X-Forwarded-Host": "assist.nalandapublic.edu.in",
         },
     )
     assert ast_res.status_code == 200
-    assert ast_res.json()["assistant_url"] == f"https://assist.horizon.edu/assistant/{h_ast}"
+    assert ast_res.json()["assistant_url"] == f"https://assist.nalandapublic.edu.in/assistant/{h_ast}"
 
     pub_res = client.get(f"/api/assistant/public/{h_ast}")
     assert pub_res.status_code == 200
-    assert "Scholarship_Rules.pdf" in pub_res.json()["document_filenames"]
+    assert "Admission_and_Scholarship_Rules.pdf" in pub_res.json()["document_filenames"]
+
+
+def test_pdf_linewrap_vacation_vs_bereavement_and_low_conf_verdict(client):
+    from app.services.llm_provider import DecisionTask
+    from app.services.pipeline import _combine_decisions, _dedupe_citations
+    from app.services.retrieval import RetrievedChunk
+    from app.services.system1_engine import _local_system1_evaluate
+
+    # 1. Line-wrapped 10-day vacation rule must beat the 5-day bereavement rule on prompt overlap
+    p2_bereave = RetrievedChunk(
+        chunk_id="l2",
+        doc_id=1,
+        org_id=2,
+        filename="Employee_Leave_Policy.pdf",
+        page_number=2,
+        chunk_index=1,
+        content="All employees receive up to 5 days of paid bereavement leave for immediate family members.",
+        keyword_score=0.50,
+        vector_score=0.50,
+        combined_score=0.50,
+    )
+    p1_vac = RetrievedChunk(
+        chunk_id="l1",
+        doc_id=1,
+        org_id=2,
+        filename="Employee_Leave_Policy.pdf",
+        page_number=1,
+        chunk_index=0,
+        content=(
+            "Standard consecutive vacation requests are limited to a maximum of\n"
+            "10 consecutive business days without VP approval."
+        ),
+        keyword_score=0.62,
+        vector_score=0.62,
+        combined_score=0.62,
+    )
+    task = DecisionTask(
+        id="d_days",
+        decision_type="boolean",
+        role="eligibility_gate",
+        prompt="Is a request for 8 consecutive days of vacation permitted without exceeding the standard consecutive vacation cap of 10 business days?",
+        fact_key="requested_days",
+        fact_value=8,
+    )
+    # Put bereavement chunk FIRST intentionally to verify topic overlap selects the vacation cap
+    res = _local_system1_evaluate(task, [p2_bereave, p1_vac], {"requested_days": 8})
+    assert res["value"] is True
+    assert "10" in res["evidence"]
+
+    # 2. Low-confidence failed boolean (0.52) yields "Needs Policy Verification", not "Not Eligible"
+    comb = _combine_decisions(
+        [p1_vac],
+        [
+            {"id": "d_s", "decision_type": "score", "role": "evidence_support", "value": 3.5, "confidence": 0.7},
+            {"id": "d_b", "decision_type": "boolean", "role": "eligibility_gate", "value": False, "confidence": 0.52},
+        ],
+        "multi_condition_decision",
+    )
+    assert "Needs Policy Verification" in comb["verdict"]
+    assert comb["all_conditions_met"] is None
+
+    # 3. Single-topic citation deduplication filters weak unrelated documents below 0.72 * top_score
+    unrelated = RetrievedChunk(
+        chunk_id="u1",
+        doc_id=3,
+        org_id=2,
+        filename="Remote_Work_Guidelines.pdf",
+        page_number=1,
+        chunk_index=0,
+        content="Hybrid work rules.",
+        keyword_score=0.35,
+        vector_score=0.35,
+        combined_score=0.35,
+    )
+    cits = _dedupe_citations([p1_vac, p2_bereave, unrelated], max_refs=4, is_compound=False)
+    assert [c["filename"] for c in cits] == ["Employee_Leave_Policy.pdf", "Employee_Leave_Policy.pdf"]
+
+    # 4. Formatted LLM strings ('92%', 'INR 900', 'false') normalize cleanly without ValueError
+    from app.services.llm_provider import _normalize_fact_value
+
+    assert _normalize_fact_value("board_percentage", "92%") == 92.0
+    assert _normalize_fact_value("amount_inr", "INR 900") == 900.0
+    assert _normalize_fact_value("has_receipt", "false") is False
+
+    pct_chunk = RetrievedChunk(
+        chunk_id="pct1",
+        doc_id=4,
+        org_id=1,
+        filename="Admission_and_Scholarship_Rules.pdf",
+        page_number=2,
+        chunk_index=0,
+        content="Full Merit Fee Waiver requires at least 90% in Class X board exams and at least 85% attendance.",
+        keyword_score=0.8,
+        vector_score=0.6,
+        combined_score=0.72,
+    )
+    pct_task = DecisionTask(
+        id="d_pct",
+        decision_type="boolean",
+        role="eligibility_gate",
+        prompt="Does 92% marks satisfy the Full Merit Fee Waiver minimum percentage?",
+        fact_key="board_percentage",
+        fact_value="92%",
+    )
+    pct_res = _local_system1_evaluate(pct_task, [pct_chunk], {"board_percentage": "92%"})
+    assert pct_res["value"] is True

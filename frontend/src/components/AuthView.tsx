@@ -273,32 +273,34 @@ export function AuthView({ onAuthenticated, onAnnounce }: AuthViewProps) {
             </p>
             <div className="stack-lg" style={{ gap: "0.75rem" }}>
               <div className="card" style={{ padding: "0.9rem" }}>
-                <h3>Organization A: Horizon University Financial Aid</h3>
+                <h3>Organization A: Nalanda Public School (CBSE)</h3>
                 <p className="muted" style={{ fontSize: "0.84rem", margin: "0.2rem 0 0.6rem" }}>
-                  PDFs: <code>Scholarship_Rules.pdf</code>, <code>Campus_Housing_Policy.pdf</code>,{" "}
-                  <code>Academic_Appeals_Guide.pdf</code>
+                  PDFs: <code>Admission_and_Scholarship_Rules.pdf</code>,{" "}
+                  <code>School_Timings_and_Transport_Rules.pdf</code>,{" "}
+                  <code>CBSE_Exam_and_Reevaluation_Guide.pdf</code>
                 </p>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => fillDemo("admin@horizon.edu", "HorizonDemo123!")}
+                  onClick={() => fillDemo("admin@nalandapublic.edu.in", "NalandaDemo123!")}
                 >
-                  Fill Horizon University Sign-In
+                  Fill Nalanda Public School Sign-In
                 </button>
               </div>
 
               <div className="card" style={{ padding: "0.9rem" }}>
-                <h3>Organization B: NovaCloud Systems HR</h3>
+                <h3>Organization B: Vidya Mandir International School (ICSE)</h3>
                 <p className="muted" style={{ fontSize: "0.84rem", margin: "0.2rem 0 0.6rem" }}>
-                  PDFs: <code>Employee_Leave_Policy.pdf</code>, <code>Expense_Reimbursement_Rules.pdf</code>,{" "}
-                  <code>Remote_Work_Guidelines.pdf</code>
+                  PDFs: <code>Staff_and_Student_Leave_Policy.pdf</code>,{" "}
+                  <code>Excursion_and_Expense_Rules.pdf</code>,{" "}
+                  <code>Olympiad_and_Club_Guidelines.pdf</code>
                 </p>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => fillDemo("hr@novacloud.io", "NovaCloudDemo123!")}
+                  onClick={() => fillDemo("office@vidyamandir.edu.in", "VidyaDemo123!")}
                 >
-                  Fill NovaCloud HR Sign-In
+                  Fill Vidya Mandir School Sign-In
                 </button>
               </div>
             </div>

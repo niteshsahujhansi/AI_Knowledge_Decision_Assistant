@@ -152,6 +152,11 @@ def _combine_decisions(
     if bool_tasks:
         if not grounded:
             verdict = "Insufficient Knowledge Base Evidence"
+        elif low_conf_bools and not all_passed:
+            # Low-confidence external System 1 guesses (< 0.60/0.65) require verification rather than
+            # asserting a hard "Not Eligible" contradiction against the retrieved PDF excerpts.
+            verdict = f"Needs Policy Verification ({len(low_conf_bools)} low-confidence System 1 condition(s))"
+            all_conditions_met = None
         elif not all_passed:
             failed_count = len(gate_failures) + len(disqualifier_failures)
             verdict = f"Not Eligible / {failed_count} of {len(bool_tasks)} condition(s) not met"
@@ -199,13 +204,23 @@ def _combine_decisions(
     }
 
 
-def _dedupe_citations(chunks: List[RetrievedChunk], max_refs: int = 4) -> List[Dict[str, Any]]:
+def _dedupe_citations(
+    chunks: List[RetrievedChunk],
+    max_refs: int = 4,
+    is_compound: bool = False,
+) -> List[Dict[str, Any]]:
     """Deduplicate retrieved chunks to unique (filename, page_number) references for the UI."""
     seen = set()
     citations: List[Dict[str, Any]] = []
+    top_score = chunks[0].combined_score if chunks else 0.0
+    min_cit_score = (
+        settings.grounding_min_relevance * 0.5
+        if is_compound or top_score < 0.50
+        else max(settings.grounding_min_relevance * 0.5, top_score * 0.72)
+    )
     for c in chunks:
         # Skip weak tail chunks once at least one strong citation has been selected
-        if c.combined_score < settings.grounding_min_relevance * 0.5 and citations:
+        if c.combined_score < min_cit_score and citations:
             continue
         key = (c.filename, c.page_number)
         if key in seen:
@@ -462,7 +477,15 @@ async def process_visitor_question(
         )
 
         grounded = bool(combined_decision["grounded"])
-        citations = _dedupe_citations(chunks, max_refs=max(4, len(query_plan.sub_queries) * 2)) if grounded else []
+        citations = (
+            _dedupe_citations(
+                chunks,
+                max_refs=max(4, len(query_plan.sub_queries) * 2),
+                is_compound=len(query_plan.sub_queries) > 1,
+            )
+            if grounded
+            else []
+        )
         status_label = "answered" if grounded else "unable_to_answer"
         latency_ms = int((time.perf_counter() - start) * 1000)
 

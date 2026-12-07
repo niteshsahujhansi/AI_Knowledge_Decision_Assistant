@@ -88,7 +88,7 @@ Guidelines:
    - Use "out_of_scope" ONLY when the Retrieved Excerpts contain NO relevant information to answer the topic asked.
 2. Always include a "score" task (role: "evidence_support", scale: [1, 5]) measuring how strongly the retrieved context supports answering the question.
 3. For multi-condition or eligibility/policy-applicability questions, decompose EACH condition into its own independent "boolean" task (role: "eligibility_gate" or "disqualifier") and, when applicable, a "choice" task (role: "policy_tier") for which policy tier/category applies.
-4. Where applicable, normalize extracted_facts keys to canonical names: gpa, academic_year, existing_sports_scholarship, tenure_months, requested_days, amount_usd, has_receipt, in_probation, employment_type.
+4. Where applicable, normalize extracted_facts keys to canonical names: gpa, board_percentage, attendance_percentage, academic_year, existing_sports_scholarship, tenure_months, requested_days, amount_usd, amount_inr, has_receipt, in_probation, employment_type. Use plain JSON numbers without '%' or currency symbols (e.g., 92, 88, 900) and JSON booleans (true/false).
 5. IMPORTANT: Phrase every "boolean" prompt positively so that true/permitted = user PASSES / SATISFIES / IS PERMITTED by the policy, and false/disqualified = user FAILS / IS DISQUALIFIED (e.g., "Is a student with an existing sports scholarship permitted to receive the Merit Scholarship?")."""
 
 
@@ -247,6 +247,23 @@ def _extract_facts_locally(question: str) -> Dict[str, Any]:
     if gpa_match:
         facts["gpa"] = float(gpa_match.group(1) or gpa_match.group(2))
 
+    # Extract Indian CBSE/ICSE attendance percentage and board/marks percentage separately
+    att_match = re.search(r"(\d+(?:\.\d+)?)\s*%\s*attendance|attendance\s*(?:of|is|=|:)?\s*(\d+(?:\.\d+)?)\s*%", q)
+    if att_match:
+        facts["attendance_percentage"] = float(att_match.group(1) or att_match.group(2))
+
+    marks_match = re.search(
+        r"(?:scored|marks|aggregate|board(?:s| exams?)?|class\s*x|percentage)\s*(?:of|is|=|:)?\s*(\d+(?:\.\d+)?)\s*%"
+        r"|(\d+(?:\.\d+)?)\s*%\s*(?:aggregate|marks|in\s+class\s*x|in\s+board)",
+        q,
+    )
+    if marks_match:
+        facts["board_percentage"] = float(marks_match.group(1) or marks_match.group(2))
+    elif "%" in q and "attendance" not in q:
+        pct_any = re.search(r"(\d+(?:\.\d+)?)\s*%", q)
+        if pct_any:
+            facts["board_percentage"] = float(pct_any.group(1))
+
     year_match = re.search(
         r"(?:(\d+)(?:st|nd|rd|th)?[- ]year|year[- ](\d+)|sophomore|junior|senior|freshman)",
         q,
@@ -263,11 +280,24 @@ def _extract_facts_locally(question: str) -> Dict[str, Any]:
         elif "senior" in q:
             facts["academic_year"] = 4
 
-    if any(k in q for k in ("sports scholarship", "athletic scholarship", "existing scholarship", "another scholarship")):
+    if any(
+        k in q
+        for k in (
+            "sports scholarship",
+            "athletic scholarship",
+            "existing scholarship",
+            "another scholarship",
+            "sports quota",
+            "sports concession",
+            "government scholarship",
+            "concession",
+        )
+    ):
         neg = any(
             p in q
             for p in (
                 "no sports",
+                "no concession",
                 "don't have",
                 "do not have",
                 "didn't have",
@@ -279,23 +309,29 @@ def _extract_facts_locally(question: str) -> Dict[str, Any]:
         )
         facts["existing_sports_scholarship"] = not neg
 
-    days_match = re.search(r"(\d+)\s*(?:consecutive\s*)?(?:days?|business days?)", q)
+    days_match = re.search(r"(\d+)\s*(?:consecutive\s*)?(?:days?|working days?|business days?|school days?)", q)
     if days_match:
         facts["requested_days"] = int(days_match.group(1))
 
-    tenure_match = re.search(r"(\d+)\s*(?:months?|mos?)\s*(?:of\s*)?(?:tenure|service|employed|with the company)?", q)
+    tenure_match = re.search(r"(\d+)\s*(?:months?|mos?)\s*(?:of\s*)?(?:tenure|service|employed|with the company|with the school)?", q)
     if tenure_match and ("month" in q or "tenure" in q or "employed" in q):
         facts["tenure_months"] = int(tenure_match.group(1))
     years_emp_match = re.search(r"(\d+)\s*years?\s*(?:of\s*)?(?:service|tenure|employed|with)", q)
     if years_emp_match:
         facts["tenure_months"] = int(years_emp_match.group(1)) * 12
 
-    money_match = re.search(r"\$\s*([0-9]+(?:\.[0-9]+)?)", q)
+    money_match = re.search(r"\$\s*([0-9,]+(?:\.[0-9]+)?)", q)
     if money_match:
-        facts["amount_usd"] = float(money_match.group(1))
+        facts["amount_usd"] = float(money_match.group(1).replace(",", ""))
+
+    inr_match = re.search(r"(?:inr|rs\.?|₹)\s*([0-9,]+(?:\.[0-9]+)?)", q)
+    if inr_match:
+        facts["amount_inr"] = float(inr_match.group(1).replace(",", ""))
 
     if "receipt" in q:
-        facts["has_receipt"] = not any(p in q for p in ("no receipt", "lost my receipt", "without a receipt", "missing receipt"))
+        facts["has_receipt"] = not (
+            re.search(r"\b(?:no|lost|missing|without)\b[^.?!]{0,25}\breceipt\b", q) is not None
+        )
 
     if "remote" in q or "work from home" in q or "wfh" in q:
         facts["remote_request"] = True
@@ -412,11 +448,15 @@ def _local_contextualize_and_split(question: str, history: List[Dict[str, str]])
             fact_phrases.append(f"a year {merged_facts['academic_year']} student")
         if "gpa" in merged_facts:
             fact_phrases.append(f"GPA {merged_facts['gpa']}")
+        if "board_percentage" in merged_facts:
+            fact_phrases.append(f"{merged_facts['board_percentage']}% marks")
+        if "attendance_percentage" in merged_facts:
+            fact_phrases.append(f"{merged_facts['attendance_percentage']}% attendance")
         if "existing_sports_scholarship" in merged_facts:
             fact_phrases.append(
-                "already have a sports scholarship"
+                "already have a sports concession"
                 if merged_facts["existing_sports_scholarship"]
-                else "no sports scholarship"
+                else "no sports concession"
             )
         if "tenure_months" in merged_facts:
             fact_phrases.append(f"{merged_facts['tenure_months']} months tenure")
@@ -424,6 +464,8 @@ def _local_contextualize_and_split(question: str, history: List[Dict[str, str]])
             fact_phrases.append(f"{merged_facts['requested_days']} consecutive days")
         if "amount_usd" in merged_facts:
             fact_phrases.append(f"${merged_facts['amount_usd']:.2f} expense")
+        if "amount_inr" in merged_facts:
+            fact_phrases.append(f"INR {merged_facts['amount_inr']:.0f} expense")
         if "has_receipt" in merged_facts:
             fact_phrases.append("with a receipt" if merged_facts["has_receipt"] else "without a receipt")
 
@@ -577,6 +619,32 @@ def _local_decompose(
         )
         idx += 1
 
+    if "board_percentage" in facts:
+        tasks.append(
+            DecisionTask(
+                id=f"d_bool_{idx}",
+                decision_type="boolean",
+                role="eligibility_gate",
+                prompt=f"Do board/exam marks of {facts['board_percentage']}% satisfy the minimum percentage requirement in {question}?",
+                fact_key="board_percentage",
+                fact_value=facts["board_percentage"],
+            )
+        )
+        idx += 1
+
+    if "attendance_percentage" in facts:
+        tasks.append(
+            DecisionTask(
+                id=f"d_bool_{idx}",
+                decision_type="boolean",
+                role="eligibility_gate",
+                prompt=f"Does attendance of {facts['attendance_percentage']}% satisfy the minimum attendance requirement in {question}?",
+                fact_key="attendance_percentage",
+                fact_value=facts["attendance_percentage"],
+            )
+        )
+        idx += 1
+
     if "academic_year" in facts:
         tasks.append(
             DecisionTask(
@@ -647,6 +715,19 @@ def _local_decompose(
         )
         idx += 1
 
+    if "amount_inr" in facts:
+        tasks.append(
+            DecisionTask(
+                id=f"d_bool_{idx}",
+                decision_type="boolean",
+                role="eligibility_gate",
+                prompt=f"Is an expense amount of INR {facts['amount_inr']:.0f} within the reimbursable cap/limit in {question}?",
+                fact_key="amount_inr",
+                fact_value=facts["amount_inr"],
+            )
+        )
+        idx += 1
+
     if "has_receipt" in facts:
         tasks.append(
             DecisionTask(
@@ -691,7 +772,7 @@ def _local_decompose(
         idx += 1
 
     if q_type in ("policy", "multi_condition_decision"):
-        if any(w in q_lower for w in ("scholarship", "merit", "grant", "aid")):
+        if any(w in q_lower for w in ("scholarship", "merit", "grant", "aid", "waiver", "concession")):
             choice_opts = ["Full Merit Eligible", "Partial / Standard Eligible", "Ineligible / Disqualified", "Requires Manual Review"]
         elif any(w in q_lower for w in ("reimburs", "expense", "receipt", "travel", "meal")):
             choice_opts = ["Auto-Approved Within Cap", "Requires Manager Approval", "Not Reimbursable", "Requires Receipt / Review"]
@@ -718,6 +799,46 @@ def _local_decompose(
         decision_tasks=tasks,
         provider_used="local_fallback",
     )
+
+
+_NUMERIC_FACT_KEYS = {
+    "gpa",
+    "board_percentage",
+    "attendance_percentage",
+    "academic_year",
+    "tenure_months",
+    "requested_days",
+    "amount_usd",
+    "amount_inr",
+}
+_INT_FACT_KEYS = {"academic_year", "tenure_months", "requested_days"}
+_BOOL_FACT_KEYS = {"existing_sports_scholarship", "has_receipt", "in_probation", "remote_request"}
+
+
+def _normalize_fact_value(fkey: str | None, val: Any) -> Any:
+    """Coerce LLM-emitted strings like '92%', 'INR 900', or 'false' into typed numbers/booleans."""
+    if val is None:
+        return None
+    if fkey in _BOOL_FACT_KEYS:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "yes", "1"}:
+                return True
+            if low in {"false", "no", "0", "none"}:
+                return False
+    if fkey in _NUMERIC_FACT_KEYS or (isinstance(val, str) and re.fullmatch(r"\s*(?:inr|rs\.?|₹|\$)?\s*-?[0-9,]+(?:\.[0-9]+)?\s*%?\s*", val, re.IGNORECASE)):
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return int(val) if fkey in _INT_FACT_KEYS else float(val)
+        if isinstance(val, str):
+            m = re.search(r"-?[0-9,]+(?:\.[0-9]+)?", val.replace(",", ""))
+            if m:
+                num = float(m.group(0))
+                return int(round(num)) if fkey in _INT_FACT_KEYS else num
+    return val
 
 
 async def understand_and_decompose(
@@ -761,7 +882,7 @@ async def understand_and_decompose(
                     options=[str(o) for o in (raw_t.get("options") or [])],
                     scale=[int(x) for x in (raw_t.get("scale") or [1, 5])][:2],
                     fact_key=raw_t.get("fact_key"),
-                    fact_value=raw_t.get("fact_value"),
+                    fact_value=_normalize_fact_value(raw_t.get("fact_key"), raw_t.get("fact_value")),
                 )
             )
         if not tasks:
@@ -769,7 +890,7 @@ async def understand_and_decompose(
 
         raw_llm_facts = data.get("extracted_facts")
         clean_llm_facts = (
-            {k: v for k, v in raw_llm_facts.items() if v is not None}
+            {k: _normalize_fact_value(k, v) for k, v in raw_llm_facts.items() if v is not None}
             if isinstance(raw_llm_facts, dict)
             else {}
         )
