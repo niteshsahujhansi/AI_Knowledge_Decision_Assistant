@@ -116,8 +116,9 @@ pytest -v
 ## 3. System Architecture
 
 ```mermaid
-flowchart TD
+flowchart LR
     subgraph Phase1["Phase 1: Ingestion & Indexing"]
+        direction LR
         U1["Admin Uploads PDF File (POST /api/documents)"]
         A1["Admin Auth & Resolve org_id (HMAC adm_ Token)"]
         V1["Mandatory Validation (Max 10 MB, 20 Pages, 10 PDFs/org, %PDF-)"]
@@ -130,6 +131,7 @@ flowchart TD
     end
 
     subgraph Phase2["Phase 2: Retrieval, System 1 & Answer Pipeline"]
+        direction LR
         U2["Visitor Asks Query (POST /api/ask)"]
         A2["Assistant Token Auth & Resolve org_id (Opaque ast_ Token)"]
         V2["Input Validation (Non-Empty Query, Token Check)"]
@@ -139,7 +141,7 @@ flowchart TD
         L1["LLM Stage 1: Divide Query into Atomic Decision Tasks + Extract User Facts"]
 
         subgraph S1["System 1 Decision Models (Parallel - asyncio.gather)"]
-            direction LR
+            direction TB
             S1Cls["Classification"]
             S1Bool["Boolean"]
             S1Choice["Choice"]
