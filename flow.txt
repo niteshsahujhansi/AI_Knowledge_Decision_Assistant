@@ -1,0 +1,29 @@
+phase 1 - ingestion
+
+user upload a file
+auth and resolves org_id
+Mandatory validation (max - 10 MB, 20 pages, 10 PDFs/org)
+divide the file into chunks
+metadata (org_id, doc_id, filename, page_number, chunk_index)
+convert the chunks into vectors
+store vector chunks with metadata into the vector db (qdrant) called indexing
+
+
+phase 2 - retrival
+
+user ask query
+auth and resolves org_id
+Input Validation
+query rewrite 
+convert the query into vector
+hybrid search (keyward + vector), RRF (Reciprocal Rank Fusion)
+llm 1 - divide the query into multiple atomic structured decision tasks + extracts user facts
+System 1 Decision Models (paraller - Classification, Boolean, Choice, Score)
+combines System 1 gates + grounding thresholds
+llm 2 (final answer generation)
+audit logging
+send answer
+
+
+
+

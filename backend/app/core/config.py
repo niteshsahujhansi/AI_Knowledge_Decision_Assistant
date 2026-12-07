@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     system1_provider: str = "auto"  # auto | typesafe_jev | laya_cloud | laya | local_system1
     typesafe_api_key: str = ""
     typesafe_api_url: str = "https://api.typesafe.ai/v1/decide"
-    laya_api_url: str = ""  # Optional hosted Laya HTTP endpoint (e.g. your free HF Docker Space URL)
+    laya_api_url: str = ""  # Optional hosted Laya HTTP endpoint (e.g. your free HF Gradio Space URL)
     laya_api_key: str = ""
     enable_laya_local: bool = False
     laya_model_name: str = "convaiinnovations/laya-typed-decisions"

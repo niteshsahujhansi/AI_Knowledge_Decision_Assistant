@@ -8,11 +8,9 @@ A working MVP of a multi-tenant SaaS **AI Knowledge & Decision Assistant** built
 
 ```text
 AI_Knowledge_Decision_Assistant/
-├── docker-compose.yml               # Local Qdrant vector database container
 ├── README.md
 ├── backend/
 │   ├── .env.example                 # Backend environment template
-│   ├── Dockerfile
 │   ├── pytest.ini
 │   ├── requirements.txt
 │   ├── app/
@@ -48,7 +46,7 @@ AI_Knowledge_Decision_Assistant/
 │       │   └── external-demo/       # Simulated external webpage embedding iframe + JS widget
 │       ├── components/              # AuthView, DashboardView, ConfirmDialog, MarkdownText, VisitorChat
 │       └── lib/api.ts               # Typed API client
-├── laya_space/                      # Optional free Hugging Face Docker Space for cloud Laya System 1
+├── laya_space/                      # Optional free Hugging Face Gradio + ZeroGPU Space for cloud Laya System 1
 └── sample_data/
     ├── test_questions.json          # 15 test questions across 2 orgs & all categories
     └── pdfs/                        # 6 multi-page sample PDFs (Nalanda CBSE & Vidya Mandir ICSE)
@@ -61,7 +59,6 @@ AI_Knowledge_Decision_Assistant/
 ### Prerequisites
 - **Python 3.11+** (verified on Python 3.14)
 - **Node.js 20+** and **npm**
-- **Docker** *(optional — for running Qdrant server via Docker Compose; if omitted, embedded local Qdrant storage runs automatically)*
 
 ### 1. Environment Configuration
 ```bash
@@ -76,7 +73,7 @@ Key environment variables ([backend/.env.example](backend/.env.example) and [fro
 | :--- | :--- | :--- |
 | `APP_SECRET_KEY` | Dev secret (change in prod) | Signs HMAC-SHA256 `adm_` admin session tokens |
 | `DATABASE_URL` | `sqlite:///./data/app.db` | SQLAlchemy relational DB (supports PostgreSQL URLs) |
-| `QDRANT_URL` / `QDRANT_PATH` | Empty / `./data/qdrant` | Set `QDRANT_URL=http://localhost:6333` for Docker Qdrant (`docker compose up -d qdrant`), or leave blank for zero-setup embedded Qdrant |
+| `QDRANT_URL` / `QDRANT_PATH` | Empty / `./data/qdrant` | Set `QDRANT_URL` for a remote/managed Qdrant server (e.g., Qdrant Cloud), or leave blank for zero-setup embedded Qdrant |
 | `LLM_PROVIDER` | `auto` (`openai` \| `gemini` \| `openai_compatible` \| `local_fallback`) | System 2 LLM backend for Stage 1 decomposition, embeddings, and Stage 2 synthesis |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` | Blank | API credentials when using external LLM/embedding providers |
 | `SYSTEM1_PROVIDER` | `auto` (`typesafe_jev` \| `laya_cloud` \| `laya` \| `local_system1`) | Parallel System 1 decision engine (`Classification`, `Boolean`, `Choice`, `Score`) |
@@ -119,22 +116,54 @@ pytest -v
 ## 3. System Architecture
 
 ```mermaid
-flowchart LR
-    Visitor["Visitor / Next.js Chat / Embedded Widget"] -->|"POST /api/ask (token, question)"| TokenAuth["Server-Side Token Validation (SQLAlchemy)"]
-    TokenAuth -->|"Resolves isolated org_id"| Qdrant["Qdrant Hybrid Search (Dense + Sparse IDF Prefetch -> RRF, org_id == X)"]
-    Qdrant -->|"Top-k chunks + calibrated grounding"| LLM1["LLM Stage 1: Question Understanding & Decomposition"]
-    LLM1 -->|"Extracted facts + typed tasks"| S1Group
+flowchart TD
+    subgraph Phase1["Phase 1: Ingestion & Indexing"]
+        U1["Admin Uploads PDF File (POST /api/documents)"]
+        A1["Admin Auth & Resolve org_id (HMAC adm_ Token)"]
+        V1["Mandatory Validation (Max 10 MB, 20 Pages, 10 PDFs/org, %PDF-)"]
+        C1["Divide File into Page-Aware Chunks"]
+        M1["Attach Metadata (org_id, doc_id, filename, page_number, chunk_index)"]
+        E1["Convert Chunks into Dense + Sparse IDF Vectors"]
+        I1["Indexing: Store Vector Chunks + Metadata in Qdrant (+ SQLAlchemy Doc Record)"]
 
-    subgraph S1Group["Parallel System 1 Decisions (asyncio.gather)"]
-        S1Cls["Classification"]
-        S1Bool["Boolean"]
-        S1Choice["Choice"]
-        S1Score["Score (1-5)"]
+        U1 --> A1 --> V1 --> C1 --> M1 --> E1 --> I1
     end
 
-    S1Group --> Combiner["Deterministic Application Logic Combiner & Grounding Gate"]
-    Combiner -->|"Combined decision state + grounded flag"| LLM2["LLM Stage 2: Grounded Answer Synthesis"]
-    LLM2 -->|"Answer + Filename.pdf — Page N + Trace"| Visitor
+    subgraph Phase2["Phase 2: Retrieval, System 1 & Answer Pipeline"]
+        U2["Visitor Asks Query (POST /api/ask)"]
+        A2["Assistant Token Auth & Resolve org_id (Opaque ast_ Token)"]
+        V2["Input Validation (Non-Empty Query, Token Check)"]
+        R2["Query Rewrite & Contextualization (Follow-ups + Sub-Query Splitting)"]
+        E2["Convert Query into Dense + Sparse IDF Vectors"]
+        H2["Hybrid Search (Keyword Sparse + Dense Vector) + RRF (Reciprocal Rank Fusion) for org_id"]
+        L1["LLM Stage 1: Divide Query into Atomic Decision Tasks + Extract User Facts"]
+
+        subgraph S1["System 1 Decision Models (Parallel - asyncio.gather)"]
+            direction LR
+            S1Cls["Classification"]
+            S1Bool["Boolean"]
+            S1Choice["Choice"]
+            S1Score["Score (1-5)"]
+        end
+
+        CB["Application Logic Combiner (Combine System 1 Gates + Grounding Thresholds)"]
+        L2["LLM Stage 2: Final Grounded Answer Generation (+ Page Citations)"]
+        LG["Audit Logging (SQLAlchemy UsageLog)"]
+        OUT["Send Answer + Document References + Decision Trace"]
+
+        U2 --> A2 --> V2 --> R2 --> E2 --> H2 --> L1
+        L1 --> S1Cls
+        L1 --> S1Bool
+        L1 --> S1Choice
+        L1 --> S1Score
+        S1Cls --> CB
+        S1Bool --> CB
+        S1Choice --> CB
+        S1Score --> CB
+        CB --> L2 --> LG --> OUT
+    end
+
+    I1 -.->|"Tenant-Isolated Knowledge Base (org_id == X)"| H2
 ```
 
 ---
@@ -211,6 +240,6 @@ To run Laya (`convaiinnovations/laya-typed-decisions`) in the cloud on Hugging F
 ## 9. Known Limitations & Production Improvements
 
 - **Database Backend**: Default SQLite file storage works locally; switch `DATABASE_URL` to PostgreSQL in production for high-concurrency writes.
-- **Qdrant Server**: Use the included `docker-compose.yml` Qdrant service (or Qdrant Cloud) in production instead of local embedded Qdrant.
+- **Qdrant Server**: Point `QDRANT_URL` (and `QDRANT_API_KEY`) to a hosted Qdrant Cloud cluster or external Qdrant server in production instead of local embedded Qdrant.
 - **Scanned PDFs**: PDFs without a text layer require adding OCR (e.g., Tesseract or cloud Document AI).
 - **Rate Limiting**: Add per-token rate limiting on `POST /api/ask` for public internet deployments.
